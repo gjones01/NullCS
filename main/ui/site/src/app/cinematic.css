@@ -1563,14 +1563,6 @@ em {
 }
 .pipeline-match-image img {
   object-fit: contain;
-  filter: saturate(0.88) contrast(1.05) brightness(0.96);
-}
-.pipeline-match-image::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background: radial-gradient(ellipse at center, transparent 55%, rgb(7 16 24 / 16%) 100%);
 }
 .telemetry-sheet {
   padding: 24px;
