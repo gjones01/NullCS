@@ -1,13 +1,14 @@
 "use client";
 
 import { useEffect, useRef, useState, type CSSProperties } from "react";
+import Image from "next/image";
 import { NeuralNetwork } from "./neural-network";
 import sample from "../../../public/assets/observatory/encounter-sample.json";
 
 const panels = [
   {
     title: "MATCH RECORDING",
-    note: "Illustrative CS2 footage / separate from the analysis samples",
+    note: "CS2 gameplay screenshot / separate from the analysis samples",
   },
   {
     title: "RECORDED MATCH DATA",
@@ -84,24 +85,13 @@ export function PipelineCards({
             </header>
             <div className="pipeline-card-content">
               {i === 0 && (
-                <div className="pipeline-video">
-                  {active && visible && foreground && (
-                    <video
-                      key={String(motion)}
-                      src="/assets/observatory/nullcs-broll.mp4"
-                      poster="/assets/observatory/nullcs-broll-poster.webp"
-                      aria-label="NullCS CS2 gameplay footage"
-                      autoPlay={motion}
-                      muted
-                      loop
-                      playsInline
-                      controls={false}
-                      disablePictureInPicture
-                      preload="metadata"
-                    >
-                      Your browser does not support video playback.
-                    </video>
-                  )}
+                <div className="pipeline-match-image">
+                  <Image
+                    src="/assets/observatory/cs2-inferno-scene.png"
+                    alt="Players facing off beside the stone arches and buildings on Inferno in Counter-Strike 2"
+                    fill
+                    sizes="(max-width: 760px) 90vw, 640px"
+                  />
                 </div>
               )}
               {i === 1 && (
