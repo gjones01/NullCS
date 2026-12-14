@@ -1,5 +1,5 @@
 awpy==2.0.2
-demoparser2==0.41.4
+demoparser2==0.42.2
 fastapi==0.141.1
 numpy==2.5.1
 pandas==3.0.5

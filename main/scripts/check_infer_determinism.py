@@ -47,7 +47,7 @@ def child_env(out_dir: Path) -> dict[str, str]:
     temporal loader then raises FileNotFoundError mid-run, so the root is passed down explicitly.
     """
     env = dict(os.environ)
-    root = env.get("NULLCS_UPLOAD_DIR", "").strip() or env.get("CLARITY_RAW_UPLOADS_DIR", "").strip()
+    root = env.get("NULLCS_UPLOAD_DIR", "").strip() or env.get("NULLCS_RAW_UPLOADS_DIR", "").strip() or env.get("CLARITY_RAW_UPLOADS_DIR", "").strip()
     if not root:
         root = str(out_dir.parent / "raw_uploads")
         env["NULLCS_UPLOAD_DIR"] = root
@@ -131,35 +131,25 @@ def main() -> int:
     prov_a = load_provenance(out_dir, demo_a)
     prov_b = load_provenance(out_dir, demo_b)
 
-    merged = da.merge(db, on="steamid", suffixes=("_a", "_b"))
-    if merged.empty:
-        raise RuntimeError("No overlapping players across runs to compare.")
-
-    same_model_path = (merged["model_artifact_path_a"] == merged["model_artifact_path_b"]).all()
-    same_model_hash = (merged["model_sha256_a"] == merged["model_sha256_b"]).all()
-    same_raw = (merged["raw_proba_a"].round(12) == merged["raw_proba_b"].round(12)).all()
-    same_provenance = prov_a == prov_b
-
-    print(f"[CHECK] same_model_path={bool(same_model_path)}")
-    print(f"[CHECK] same_model_sha256={bool(same_model_hash)}")
-    print(f"[CHECK] same_raw_proba={bool(same_raw)}")
-    print(f"[CHECK] same_parser_provenance={bool(same_provenance)}")
-    if not prov_a and not prov_b:
-        print("[WARN] neither run recorded parser provenance; the score cannot be traced to a parser build")
-    elif not same_provenance:
-        print(f"[FAIL] run A provenance: {json.dumps(prov_a, sort_keys=True)}")
-        print(f"[FAIL] run B provenance: {json.dumps(prov_b, sort_keys=True)}")
-
-    if not (same_model_path and same_model_hash and same_raw and same_provenance):
-        diffs = merged[
-            (merged["model_artifact_path_a"] != merged["model_artifact_path_b"])
-            | (merged["model_sha256_a"] != merged["model_sha256_b"])
-            | (merged["raw_proba_a"].round(12) != merged["raw_proba_b"].round(12))
-        ]
-        if not diffs.empty:
-            print(diffs.head(20).to_string(index=False))
-        raise AssertionError("Determinism check failed.")
-
+    if not prov_a or prov_a != prov_b:
+        raise AssertionError("Missing or inconsistent parser provenance")
+    for trace in (ta, tb):
+        if not trace["players"] or trace["feature_diagnostics"]["missing_feature_count"]:
+            raise AssertionError("Empty scores or incomplete feature contract")
+        if not all(row["gating_rules"]["n_players_filter_applied"] for row in trace["players"]):
+            raise AssertionError("Missing eligibility check")
+    pd.testing.assert_frame_equal(da, db, check_exact=True)
+    if ta["players"] != tb["players"]:
+        raise AssertionError("Player order, features or calibrated outputs differ")
+    ranked = []
+    manifests = []
+    for path in (trace_a_path, trace_b_path):
+        ranked.append(pd.read_csv(path.with_name("ranked_players_infer.csv"), dtype=str).drop(columns="demo_id"))
+        manifests.append(load_trace(path.with_name("infer_manifest.json")))
+    pd.testing.assert_frame_equal(*ranked, check_exact=True)
+    if manifests[0]["eligibility"] != manifests[1]["eligibility"]:
+        raise AssertionError("Dropped players differ")
+    print(f"[CHECK] exact ranked rows, feature traces, eligibility, provenance: {len(da)} players")
     print("[OK] Determinism check passed.")
     return 0
 

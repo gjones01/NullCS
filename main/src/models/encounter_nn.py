@@ -426,20 +426,20 @@ def _load_match_for_demo_id(demo_id: str):
         else:
             raise FileNotFoundError(f"Unsupported demo source for temporal model: {demo_id}")
 
-    ticks = build_mod.prepare_ticks(match)
-    tick_index = build_mod.build_tick_index(ticks)
-    shots = match.shots.copy()
-    starts = [int(x) for x in match.rounds["start_tick"].dropna().tolist()] if not match.rounds.empty else []
-    if not shots.empty:
-        if "shot_tick" in shots.columns:
-            shots["round_num"] = shots["shot_tick"].apply(lambda t: cs2cd_adapter._assign_round_num(int(t), starts))
-        else:
-            shots["round_num"] = pd.Series(dtype="int64")
-    else:
-        shots["round_num"] = pd.Series(dtype="int64")
-    shot_index = build_mod.build_shot_index(shots)
-    damage_index = build_mod.build_pair_index(match.damages.copy(), "tick")
-    return match, tick_index, shot_index, damage_index
+    _, indexes = build_mod.prepare_match_indexes(match)
+    return indexes
+
+
+def _angular_motion(yaw, pitch, elapsed):
+    # Preserve the old float32 wrapped deltas and float64 hypot/jerk arithmetic.
+    dy = _wrap_deg_np(np.diff(yaw)).astype(np.float64)
+    dp = _wrap_deg_np(np.diff(pitch)).astype(np.float64)
+    speed = np.hypot(dy, dp) / elapsed
+    velocity = np.zeros(len(yaw), dtype=np.float32)
+    jerk = np.zeros_like(velocity)
+    velocity[1:] = speed
+    jerk[2:] = np.abs(speed[1:] - velocity[1:-1]) / elapsed[1:]
+    return velocity, jerk
 
 
 def _resample_channel(values: np.ndarray, seq_len: int) -> np.ndarray:
@@ -453,7 +453,7 @@ def _resample_channel(values: np.ndarray, seq_len: int) -> np.ndarray:
     return np.interp(dst, src, vals).astype(np.float32, copy=False)
 
 
-def build_temporal_sequences_for_demo(encounters: pd.DataFrame, seq_len: int = 32, channel_cols: list[str] | None = None) -> np.ndarray:
+def build_temporal_sequences_for_demo(encounters: pd.DataFrame, seq_len: int = 32, channel_cols: list[str] | None = None, *, indexes=None) -> np.ndarray:
     build_mod = _load_local_module("_nullcs_build_cs2cd_engagement_features_seq", ("src", "features", "build_cs2cd_engagement_features.py"))
 
     if encounters.empty:
@@ -462,7 +462,7 @@ def build_temporal_sequences_for_demo(encounters: pd.DataFrame, seq_len: int = 3
 
     cols = channel_cols or temporal_channel_columns()
     demo_id = str(encounters["demo_id"].iloc[0])
-    match, tick_index, shot_index, damage_index = _load_match_for_demo_id(demo_id)
+    tick_index, shot_index, damage_index = indexes if indexes is not None else _load_match_for_demo_id(demo_id)
     seqs = np.zeros((len(encounters), len(cols), seq_len), dtype=np.float32)
 
     def _event_distances(ticks: np.ndarray, event_ticks: set[int]) -> tuple[np.ndarray, np.ndarray]:
@@ -528,35 +528,17 @@ def build_temporal_sequences_for_demo(encounters: pd.DataFrame, seq_len: int = 3
         cmd_view_gap_yaw = _wrap_deg_np(cmd_yaw - a_yaw).astype(np.float32, copy=False)
         cmd_view_gap_pitch = _wrap_deg_np(cmd_pitch - a_pitch).astype(np.float32, copy=False)
 
-        ang_vel = np.zeros(tick_values.shape[0], dtype=np.float32)
-        ang_jerk = np.zeros(tick_values.shape[0], dtype=np.float32)
-        los_ang_vel = np.zeros(tick_values.shape[0], dtype=np.float32)
-        los_ang_jerk = np.zeros(tick_values.shape[0], dtype=np.float32)
-        for i in range(1, tick_values.shape[0]):
-            dt = max(1, int(tick_values[i] - tick_values[i - 1]))
-            av = np.hypot(float(_wrap_deg_np(np.array([a_yaw[i] - a_yaw[i - 1]], dtype=np.float32))[0]), float(_wrap_deg_np(np.array([a_pitch[i] - a_pitch[i - 1]], dtype=np.float32))[0])) / dt
-            lv = np.hypot(float(_wrap_deg_np(np.array([target_yaw[i] - target_yaw[i - 1]], dtype=np.float32))[0]), float(_wrap_deg_np(np.array([target_pitch[i] - target_pitch[i - 1]], dtype=np.float32))[0])) / dt
-            ang_vel[i] = float(av)
-            los_ang_vel[i] = float(lv)
-            if i >= 2:
-                ang_jerk[i] = abs(float(av) - float(ang_vel[i - 1])) / dt
-                los_ang_jerk[i] = abs(float(lv) - float(los_ang_vel[i - 1])) / dt
+        elapsed = np.maximum(1, np.diff(tick_values))
+        ang_vel, ang_jerk = _angular_motion(a_yaw, a_pitch, elapsed)
+        los_ang_vel, los_ang_jerk = _angular_motion(target_yaw, target_pitch, elapsed)
 
         v_spotted = build_mod._bool_series(enc.get("v_spotted", False), enc.index).astype(np.float32).to_numpy(dtype=np.float32)
         prev_vis = np.concatenate(([v_spotted[0]], v_spotted[:-1])) if v_spotted.size else np.zeros(0, dtype=np.float32)
         visible_transition_on = np.clip(v_spotted - prev_vis, 0.0, 1.0).astype(np.float32, copy=False)
         visible_transition_off = np.clip(prev_vis - v_spotted, 0.0, 1.0).astype(np.float32, copy=False)
-        ticks_since_visible = np.zeros(tick_values.shape[0], dtype=np.float32)
-        visible_run = 0.0
-        for i, is_visible in enumerate(v_spotted):
-            if is_visible >= 0.5:
-                if i == 0 or prev_vis[i] < 0.5:
-                    visible_run = 0.0
-                else:
-                    visible_run += max(1, int(tick_values[i] - tick_values[i - 1]))
-                ticks_since_visible[i] = visible_run
-            else:
-                visible_run = 0.0
+        timeline = np.r_[0, np.cumsum(elapsed)]
+        resets = (v_spotted < 0.5) | (prev_vis < 0.5)
+        ticks_since_visible = (timeline - np.maximum.accumulate(np.where(resets, timeline, 0))).astype(np.float32)
 
         a_scoped = build_mod._bool_series(enc.get("a_scoped", False), enc.index).astype(np.float32).to_numpy(dtype=np.float32)
         a_flashed = (pd.to_numeric(enc.get("a_flash"), errors="coerce").fillna(0.0).to_numpy(dtype=np.float32) > 0.0).astype(np.float32, copy=False)
@@ -605,8 +587,8 @@ def build_temporal_sequences_for_demo(encounters: pd.DataFrame, seq_len: int = 3
             "a_scoped": a_scoped,
             "a_flashed": a_flashed,
             "victim_flashed": victim_flashed,
-            "shot_event": enc["tick"].astype(int).map(lambda t: 1.0 if int(t) in shot_ticks else 0.0).to_numpy(dtype=np.float32),
-            "damage_event": enc["tick"].astype(int).map(lambda t: 1.0 if int(t) in damage_ticks else 0.0).to_numpy(dtype=np.float32),
+            "shot_event": np.isin(tick_values, list(shot_ticks)).astype(np.float32),
+            "damage_event": np.isin(tick_values, list(damage_ticks)).astype(np.float32),
             "ticks_to_next_shot": ticks_to_next_shot,
             "ticks_since_last_shot": ticks_since_last_shot,
             "ticks_to_next_damage": ticks_to_next_damage,
@@ -734,12 +716,13 @@ def score_encounter_frame(
     *,
     batch_size: int = 4096,
     device: str = "cpu",
+    indexes=None,
 ) -> pd.DataFrame:
     work = df.copy()
     model_type = getattr(model, "_nullcs_model_type", "mlp")
     if model_type == "temporal_cnn":
         seq_len = int(getattr(model, "_nullcs_seq_len", getattr(preproc, "seq_len", 32)))
-        raw = build_temporal_sequences_for_demo(work, seq_len=seq_len, channel_cols=feature_cols)
+        raw = build_temporal_sequences_for_demo(work, seq_len=seq_len, channel_cols=feature_cols, indexes=indexes)
         x = preproc.transform_array(raw)
     else:
         x = preproc.transform_frame(work[feature_cols] if set(feature_cols).issubset(work.columns) else work)

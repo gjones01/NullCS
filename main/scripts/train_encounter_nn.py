@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 import json
 import math
+from time import perf_counter
 from datetime import datetime
 import os
 from pathlib import Path
@@ -72,6 +73,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--model-type", default="temporal_cnn", choices=["mlp", "temporal_cnn"])
     ap.add_argument("--seq-len", type=int, default=32)
     ap.add_argument("--epochs", type=int, default=18)
+    ap.add_argument("--pilot-summary", type=Path, help="Time the first outer fold only and write a diagnostic JSON.")
     ap.add_argument("--batch-size", type=int, default=2048)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--weight-decay", type=float, default=1e-4)
@@ -279,15 +281,29 @@ def _fit_fold(
     feature_cols: list[str],
     args: argparse.Namespace,
 ) -> tuple[np.ndarray, dict[str, object], dict[str, object]]:
+    started = perf_counter()
+    groups = train_df["demo_id"].to_numpy()
+    if set(groups).intersection(val_df["demo_id"]):
+        raise ValueError("Outer evaluation demos overlap training")
+    splits = GroupKFold(n_splits=min(5, len(set(groups))))
+    fit_idx, stop_idx = next(splits.split(groups, groups=groups))
+    stop_df = train_df.iloc[stop_idx]
+    train_df = train_df.iloc[fit_idx]
+    if train_df.label.nunique() != 2 or stop_df.label.nunique() != 2:
+        raise ValueError("Early stopping requires both labels in fit and stopping partitions")
     if args.model_type == "temporal_cnn":
         if x_train_raw is None or x_val_raw is None:
             raise RuntimeError("Temporal model selected but raw sequence tensors were not provided.")
+        x_stop_raw = x_train_raw[stop_idx]
+        x_train_raw = x_train_raw[fit_idx]
         preproc = fit_temporal_preprocessor(x_train_raw, feature_cols, seq_len=args.seq_len)
         x_train = preproc.transform_array(x_train_raw)
+        x_stop = preproc.transform_array(x_stop_raw)
         x_val = preproc.transform_array(x_val_raw)
     else:
         preproc = fit_preprocessor(train_df, feature_cols)
         x_train = preproc.transform_frame(train_df)
+        x_stop = preproc.transform_frame(stop_df)
         x_val = preproc.transform_frame(val_df)
     y_train = train_df["label"].to_numpy(dtype=np.float32)
     y_val = val_df["label"].to_numpy(dtype=np.float32)
@@ -306,7 +322,9 @@ def _fit_fold(
     best_epoch = 0
     stale = 0
 
+    epoch_seconds = []
     for epoch in range(1, args.epochs + 1):
+        epoch_start = perf_counter()
         model.train()
         for xb, yb in train_loader:
             xb = xb.to(device)
@@ -317,11 +335,9 @@ def _fit_fold(
             loss.backward()
             optimizer.step()
 
-        val_probs = predict_probabilities(model, x_val, batch_size=args.batch_size, device=str(device))
-        try:
-            val_ap = float(average_precision_score(y_val, val_probs))
-        except Exception:
-            val_ap = 0.0
+        stop_probs = predict_probabilities(model, x_stop, batch_size=args.batch_size, device=str(device))
+        val_ap = float(average_precision_score(stop_df.label, stop_probs))
+        epoch_seconds.append(perf_counter() - epoch_start)
         if val_ap > best_ap + 1e-4:
             best_ap = val_ap
             best_epoch = epoch
@@ -339,6 +355,14 @@ def _fit_fold(
         "average_precision": float(average_precision_score(y_val, final_probs)),
         "roc_auc": float(roc_auc_score(y_val, final_probs)) if len(np.unique(y_val)) > 1 else float("nan"),
         "best_epoch": int(best_epoch),
+        "fit_rows": len(train_df),
+        "stopping_rows": len(stop_df),
+        "test_rows": len(val_df),
+        "fit_demos": train_df.demo_id.nunique(),
+        "stopping_demos": stop_df.demo_id.nunique(),
+        "test_demos": val_df.demo_id.nunique(),
+        "epoch_seconds": epoch_seconds,
+        "fold_seconds": perf_counter() - started,
     }
     model_payload = {
         "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
@@ -399,6 +423,8 @@ def _augment_scored_encounters(df: pd.DataFrame) -> pd.DataFrame:
 
 def main() -> int:
     args = parse_args()
+    torch.manual_seed(RANDOM_STATE)
+    np.random.seed(RANDOM_STATE)
     train_mode = resolve_train_data_mode(args.train_data)
     df = _load_labeled_encounters(train_mode, max_demos=args.max_demos)
     feature_cols = temporal_channel_columns() if args.model_type == "temporal_cnn" else select_encounter_feature_columns(df)
@@ -408,6 +434,8 @@ def main() -> int:
     if args.model_type == "temporal_cnn":
         if not args.rebuild_temporal_cache:
             raw_temporal = _load_temporal_cache(df, train_mode, args.seq_len, feature_cols)
+        if raw_temporal is None and args.pilot_summary:
+            raise RuntimeError("Timing pilot requires a matching temporal cache")
         if raw_temporal is None:
             raw_temporal = _build_temporal_tensor(
                 df,
@@ -436,6 +464,12 @@ def main() -> int:
         x_train_raw = raw_temporal[train_idx] if raw_temporal is not None else None
         x_val_raw = raw_temporal[val_idx] if raw_temporal is not None else None
         val_probs, metrics, _payload = _fit_fold(train_df, val_df, x_train_raw, x_val_raw, feature_cols, args)
+        if args.pilot_summary:
+            args.pilot_summary.parent.mkdir(parents=True, exist_ok=True)
+            args.pilot_summary.write_text(json.dumps(dict(metrics, fold=fold_id, torch_version=torch.__version__,
+                                                         threads=torch.get_num_threads()), indent=2), encoding="utf8")
+            print(f"[PILOT] {metrics}", flush=True)
+            return 0
         oof[val_idx] = val_probs
         metrics["fold_id"] = fold_id
         metrics["train_rows"] = int(len(train_df))

@@ -6,6 +6,7 @@ Uses requests (already required by awpy). Does not need backend keys.
 from __future__ import annotations
 import argparse
 import json
+import math
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -28,7 +29,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--site', required=True)
     p.add_argument('--demo', required=True, type=Path)
-    p.add_argument('--repeat', type=int, choices=(1, 2), default=1)
+    p.add_argument('--repeat', type=int, choices=(1, 2), default=2)
     p.add_argument('--timeout', type=int, default=1800)
     p.add_argument('--json-out', type=Path)
     args = p.parse_args()
@@ -79,7 +80,20 @@ def main():
                     raise TimeoutError('Analysis did not finish')
                 time.sleep(2)
             result = get(f'/{job}/results')
-            assert result['players']
+            players = result["players"]
+            if not players or len({p["steamid"] for p in players}) != len(players):
+                raise AssertionError("Missing or duplicate ranked players")
+            if [p["rank"] for p in players] != list(range(1, len(players) + 1)):
+                raise AssertionError("Non-contiguous player ranks")
+            for player in players:
+                for name in ("model_score", "risk", "calibrated_probability", "confidence"):
+                    value = player[name]
+                    if value is None or not math.isfinite(value) or not 0 <= value <= 1:
+                        raise AssertionError(f"Invalid {name}")
+            if not result["demo"]["parser_provenance"].get("demoparser2_version"):
+                raise AssertionError("Missing parser version")
+            if not all(result["model"].get(k) for k in ("sha256", "feature_list_sha256", "calibration_used")):
+                raise AssertionError("Missing scoring provenance or calibration")
             assert all(player['explanation']['state'] == 'unavailable' for player in result['players'])
             assert [e['stage'] for e in status['events']] == ['upload_pending', 'uploading', 'queued', 'preparing', 'parsing', 'feature_processing', 'inference', 'scoring', 'results_ready']
             assert 'C:\\' not in json.dumps(result) and 'model_artifact_path' not in json.dumps(result)
@@ -109,7 +123,7 @@ def main():
                          'total_seconds': time.monotonic() - start, 'players': signature,
                          'model': result['model'], 'parser': result['demo']['parser_provenance'], 'evidence': evidence})
             print(f'[PASS] run {index+1}: {len(signature)} real ranked players; {len(evidence)} evidence tables', flush=True)
-    deterministic = None if len(runs) == 1 else all(runs[0][key] == runs[1][key] for key in ('players', 'model', 'parser'))
+    deterministic = None if len(runs) == 1 else all(runs[0][key] == runs[1][key] for key in ('players', 'model', 'parser', 'evidence'))
     summary = {'demo': args.demo.name, 'size_bytes': metadata['size'], 'runs': runs, 'equal_ranked_outputs': deterministic}
     if args.json_out:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)

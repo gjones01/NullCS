@@ -24,6 +24,8 @@ class PipelineFailure(Exception):
 
 def failure_from_log(text: str, stage: str) -> PipelineFailure:
     lower = text.lower()
+    if "no eligible players" in lower:
+        return PipelineFailure("insufficient_evidence", "Analysis requires 8 distinct attackers and 5 kills with timing per ranked player.")
     if "tick schema is missing" in lower:
         return PipelineFailure("parser_contract", "A required tick field is missing. This demo does not match the installed parser's model-input contract; no result was produced.")
     if any(x in lower for x in ("entitynotfound", "demoparser.exception", "unknowndemocmd", "illegalpathop")):

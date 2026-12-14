@@ -115,8 +115,9 @@ def empty_encounters_df() -> pd.DataFrame:
         "start_tick",
         "end_tick",
         "exposure_duration",
-        "visible_tick_count",
-        "occluded_tick_count",
+        "front_cone_tick_count",
+        "front_cone_fraction",
+        "aim_error_at_cone_entry",
         "visible_ratio",
         "time_to_first_shot",
         "time_to_first_damage",
@@ -571,8 +572,7 @@ def build_kill_rows(
             t0 = np.nan
         first_shot = first_shot_tick_indexed(shot_index, attacker, round_num, max(0, kill_tick - W_PRE), kill_tick)
         rt = float(first_shot - t0) if pd.notna(first_shot) and pd.notna(t0) else np.nan
-        vis_before_shot = float(first_shot - t0) if pd.notna(first_shot) and pd.notna(t0) else np.nan
-        vis_before_kill = float(kill_tick - t0) if pd.notna(t0) else np.nan
+        cone_to_kill = float(kill_tick - t0) if pd.notna(t0) else np.nan
         label = 1 if attacker in match.cheater_ids else 0
         rows.append(
             {
@@ -580,7 +580,7 @@ def build_kill_rows(
                 "map_name": match.map_name,
                 "round_num": round_num,
                 "kill_tick": kill_tick,
-                "t0_visible": t0,
+                "t0_front_cone": t0,
                 "first_shot_tick": first_shot,
                 "rt_ticks": rt,
                 "attacker_steamid": attacker,
@@ -590,13 +590,13 @@ def build_kill_rows(
                 "weapon": str(getattr(k, "weapon", "")),
                 "headshot": bool(getattr(k, "headshot", False)),
                 "distance": float(getattr(k, "distance", np.nan)),
-                "visible_ticks_before_shot": vis_before_shot,
-                "visible_ticks_before_kill": vis_before_kill,
+                "ticks_from_cone_to_shot": rt,
+                "ticks_from_cone_to_kill": cone_to_kill,
                 "shots_last64_before_kill": shots_last_window_indexed(shot_index, attacker, round_num, kill_tick, 64),
                 "shots_last128_before_kill": shots_last_window_indexed(shot_index, attacker, round_num, kill_tick, 128),
-                "is_micropeek_4": bool(pd.notna(vis_before_shot) and vis_before_shot <= 4),
-                "is_micropeek_6": bool(pd.notna(vis_before_shot) and vis_before_shot <= 6),
-                "is_micropeek_8": bool(pd.notna(vis_before_shot) and vis_before_shot <= 8),
+                "is_micropeek_4": bool(pd.notna(rt) and rt <= 4),
+                "is_micropeek_6": bool(pd.notna(rt) and rt <= 6),
+                "is_micropeek_8": bool(pd.notna(rt) and rt <= 8),
                 "is_prefire": bool(pd.notna(rt) and rt <= -2),
                 "is_thrusmoke": bool(getattr(k, "is_thrusmoke", False)),
                 "label": int(label),
@@ -773,8 +773,10 @@ def build_encounter_rows(
                 "start_tick": start_tick,
                 "end_tick": end_tick,
                 "exposure_duration": int(end_tick - start_tick + 1),
-                "visible_tick_count": int(len(enc)),
-                "occluded_tick_count": 0,
+                "front_cone_tick_count": int(len(enc)),
+                "front_cone_fraction": float(len(enc) / max(1, end_tick - start_tick + 1)),
+                "aim_error_at_cone_entry": float(enc["aim_error_deg"].iloc[0]),
+                # Compatibility fields for the frozen model and existing parquet consumers.
                 "visible_ratio": 1.0,
                 "time_to_first_shot": float(first_shot - start_tick) if pd.notna(first_shot) else np.nan,
                 "time_to_first_damage": float(first_damage - start_tick) if pd.notna(first_damage) else np.nan,
@@ -836,7 +838,7 @@ def build_encounter_rows(
     return df
 
 
-def build_match_outputs(match: cs2cd_adapter.CS2CDMatch) -> tuple[pd.DataFrame, pd.DataFrame]:
+def prepare_match_indexes(match: cs2cd_adapter.CS2CDMatch):
     ticks = prepare_ticks(match)
     names = player_name_map(ticks)
     tick_index = build_tick_index(ticks)
@@ -851,6 +853,11 @@ def build_match_outputs(match: cs2cd_adapter.CS2CDMatch) -> tuple[pd.DataFrame, 
         shots["round_num"] = pd.Series(dtype="int64")
     shot_index = build_shot_index(shots)
     damage_index = build_pair_index(match.damages.copy(), "tick")
+    return names, (tick_index, shot_index, damage_index)
+
+
+def build_match_outputs(match: cs2cd_adapter.CS2CDMatch, *, prepared=None) -> tuple[pd.DataFrame, pd.DataFrame]:
+    names, (tick_index, shot_index, damage_index) = prepared or prepare_match_indexes(match)
     kill_index = build_pair_index(match.kills.copy(), "kill_tick")
     kill_rows = build_kill_rows(match, tick_index, shot_index, names=names)
     encounter_rows = build_encounter_rows(match, tick_index, shot_index, damage_index, kill_index, names=names)

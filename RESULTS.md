@@ -1,5 +1,67 @@
 # Results
 
+## December 2026 conditional XGBoost evaluation
+
+With 449 features the nested evaluation achieved **0.7983 average precision**
+and **0.9592 ROC-AUC** on 6,886 player rows from 860 demos. The highest raw
+score belonged to a labelled player in **273 of 293** positive demos (93.2%).
+A random ordering would average 64.4%. Among the 60 demos with one labelled
+player, the corresponding result was 49 of 60 (81.7%) against 32.3% by chance.
+
+The folds isolate demos during XGBoost selection, fitting and calibration.
+The historical player table is frozen, including its older NN summaries and
+known constant columns. These results cannot validate the whole pipeline,
+future matches, the exact risk-sorted desktop order or a production refit.
+
+| 449-feature metric | Estimate | 90% bootstrap interval |
+| --- | ---: | ---: |
+| Player PR-AUC (average precision) | 0.7983 | 0.7629-0.8369 |
+| Player ROC-AUC | 0.9592 | 0.9513-0.9668 |
+| Top-1 in positive demos | 93.17% | 90.78-95.22% |
+| Demo ROC-AUC by maximum risk | 0.9100 | 0.8943-0.9237 |
+
+Intervals use 500 whole-demo resamples stratified by positive count.
+For each threshold the score is the held-out calibrated risk after the
+low-evidence adjustment. At 0.50, 233 negative rows were flagged across
+the dataset. **85 of 567** demos with no labelled cheater had at least
+one flag (15.0%). This is a substantial review burden.
+
+| Risk cutoff | Precision | Recall | True positives | False positives |
+| ---: | ---: | ---: | ---: | ---: |
+| 0.20 | 0.662 | 0.880 | 873 | 445 |
+| 0.30 | 0.708 | 0.862 | 855 | 352 |
+| 0.40 | 0.755 | 0.833 | 826 | 268 |
+| 0.50 | 0.775 | 0.810 | 804 | 233 |
+
+### Should lobby size and kills per player stay?
+
+**Retain the existing 449-feature production contract.** Removing these two
+features gave one more correct first-place ranking and one fewer flagged
+negative demo. None of the paired differences clearly favoured either
+configuration. Replacing the production model would require refitting,
+calibration and a separate serving validation. Evaluate the smaller set
+again when the historical player table is replaced, since lobby composition
+can reflect the dataset source.
+
+The 447-feature comparison excludes only `n_players` and `kills_per_player`.
+Both runs used the same player rows, labels and test folds. Each selected
+its own hyperparameters inside the training folds. The last column uses
+the same 500 stratified demo draws for both variants and reports the
+447-feature estimate minus the 449-feature estimate.
+
+| Metric | 447 features (90% interval) | Difference (90% interval) |
+| --- | ---: | ---: |
+| Player PR-AUC | 0.7990 (0.7642-0.8383) | +0.00075 (-0.00885 to +0.00895) |
+| Player ROC-AUC | 0.9574 (0.9493-0.9663) | -0.00181 (-0.00469 to +0.00065) |
+| Top-1 | 93.52% (91.13-95.90%) | +0.34 percentage points (-1.37 to +2.05) |
+| Flagged negative demos at 0.50 | 84 of 567 | -1 (-6 to +4) |
+
+The table above evaluates the legacy frozen player data. See [methodology](METHODOLOGY.md)
+and [release validation](DESKTOP_RELEASE.md). The separate research project below
+uses its own validation protocol.
+
+## October 2026 research pipeline
+
 Measured October 14, 2026. These are internal research results for the new evaluation
 pipeline, not accuracy claims for the current desktop installer.
 

@@ -17,6 +17,7 @@ from src.utils.project_paths import DEMOS_ROOT, PROCESSED_ROOT
 from src.utils.console import safe_print
 # Shared verbatim with src/utils/demo_labels.py (AUDIT.md F10).
 from src.utils.demo_labels import _split_steamids, ensure_columns_pl
+from src.utils.feature_contract import LONG_RANGE_METRES, MIN_KILLS, MISSING_ATTACKERS
 from src.utils.training_mode import player_features_path, player_features_summary_path, resolve_train_data_mode, source_of_demo_id
 from src.models.encounter_nn import encounter_player_feature_path
 
@@ -25,9 +26,7 @@ IN_ROOT = DEMOS_ROOT
 OUT_PATH = PROCESSED_ROOT / "player_features.parquet"
 CHEATER_CSV = PROCESSED_ROOT / "CheaterSteamIDs.csv"
 
-MIN_KILLS = 5
 FAST_RT_TICKS = 8
-LONG_RANGE_DIST = 1500.0
 LAPLACE_ALPHA = 1.0
 SHRINK_K = 10.0
 MIN_RT_EVIDENCE = 8
@@ -92,6 +91,34 @@ def parse_args() -> argparse.Namespace:
         help="Training data mode: local, cs2cd, or merged. Default resolves from env or merged.",
     )
     return ap.parse_args()
+
+
+SHRINKAGE_COLUMNS = ("rt_median", "rt_p10", "rt_p90", "dist_median")
+
+
+def shrinkage_stats_path(processed_root: Path, train_mode: str) -> Path:
+    stem = "player_features" if train_mode == "merged" else f"player_features_{train_mode}"
+    return processed_root / f"{stem}_shrinkage.json"
+
+
+def load_shrinkage_stats(path: Path) -> dict[str, float] | None:
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    stats = {}
+    for key, value in payload.items():
+        if key not in SHRINKAGE_COLUMNS:
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(number):
+            stats[str(key)] = number
+    return stats or None
 
 
 def load_cheater_map(csv_path: Path) -> dict[str, set[str]]:
@@ -322,7 +349,7 @@ def _list_to_ints(values: object) -> list[int]:
     return [int(x) for x in values]
 
 
-def build_row(g: pd.DataFrame) -> dict[str, object]:
+def build_row(g: pd.DataFrame, long_range_metres: float = LONG_RANGE_METRES) -> dict[str, object]:
     g = g.sort_values("kill_tick")
 
     rt = pd.to_numeric(g["rt_ticks"], errors="coerce")
@@ -338,10 +365,10 @@ def build_row(g: pd.DataFrame) -> dict[str, object]:
     rt_le_4_mask = (rt <= 4).fillna(False)
 
     dist = pd.to_numeric(g["distance"], errors="coerce")
-    long_range_mask = (dist >= LONG_RANGE_DIST) & rt.notna()
+    long_range_mask = (dist >= long_range_metres) & rt.notna()
     long_fast_mask = long_range_mask & (rt <= FAST_RT_TICKS)
     long_fast_4_mask = long_range_mask & (rt <= 4)
-    prefire_long_range_mask = prefire_mask & (dist >= LONG_RANGE_DIST)
+    prefire_long_range_mask = prefire_mask & (dist >= long_range_metres)
 
     rounds = pd.to_numeric(g["round_num"], errors="coerce")
     rounds_played = int(rounds.dropna().nunique())
@@ -567,6 +594,7 @@ def aggregate_kill_and_encounter_frames(
     *,
     shrinkage_fit_demo_ids: set[str] | None = None,
     shrinkage_references: dict[str, float] | None = None,
+    long_range_metres: float = LONG_RANGE_METRES,
 ) -> pd.DataFrame:
     if shrinkage_fit_demo_ids is not None and shrinkage_references is not None:
         raise ValueError("Supply fit demos or saved shrinkage references, not both")
@@ -593,8 +621,12 @@ def aggregate_kill_and_encounter_frames(
         pl.col("headshot").cast(pl.Boolean, strict=False).fill_null(False),
         pl.col("is_thrusmoke").cast(pl.Boolean, strict=False).fill_null(False),
         pl.col("is_micropeek_4").cast(pl.Boolean, strict=False).fill_null(False),
+    ).filter(
+        ~pl.col("attacker_steamid").str.to_lowercase().is_in(MISSING_ATTACKERS)
     ).sort(key_cols + ["kill_tick"])
 
+    if all_kills.is_empty():
+        return pd.DataFrame(columns=[*key_cols, "n_players", "n_kills_with_rt"])
     weapon_family_expr = (
         pl.when(pl.col("weapon").str.to_lowercase().is_in(["ak47", "m4a1", "m4a1_silencer", "famas", "galilar", "aug", "sg556"]))
         .then(pl.lit("rifle"))
@@ -613,11 +645,11 @@ def aggregate_kill_and_encounter_frames(
         (pl.col("rt_ticks") <= FAST_RT_TICKS).fill_null(False).alias("fast_rt_b"),
         (pl.col("rt_ticks") <= 2).fill_null(False).alias("rt_le_2_b"),
         (pl.col("rt_ticks") <= 4).fill_null(False).alias("rt_le_4_b"),
-        ((pl.col("distance") >= LONG_RANGE_DIST) & pl.col("rt_ticks").is_not_null()).fill_null(False).alias("long_range_b"),
+        ((pl.col("distance") >= long_range_metres) & pl.col("rt_ticks").is_not_null()).fill_null(False).alias("long_range_b"),
     ).with_columns(
         (pl.col("long_range_b") & pl.col("fast_rt_b")).alias("long_fast_b"),
         (pl.col("long_range_b") & pl.col("rt_le_4_b")).alias("long_fast_4_b"),
-        (pl.col("prefire_b") & (pl.col("distance") >= LONG_RANGE_DIST).fill_null(False)).alias("prefire_long_range_b"),
+        (pl.col("prefire_b") & (pl.col("distance") >= long_range_metres).fill_null(False)).alias("prefire_long_range_b"),
     ).with_columns(
         (pl.col("prefire_b") | pl.col("thrusmoke_b") | pl.col("long_fast_4_b") | pl.col("is_micropeek_4")).alias("signal_b")
     )
@@ -944,7 +976,7 @@ def aggregate_kill_and_encounter_frames(
     agg["rt_iqr_80"] = agg["rt_p90"] - agg["rt_p10"]
     agg["dist_tail"] = agg["dist_p90"] - agg["dist_median"]
 
-    reference_columns = ("rt_median", "rt_p10", "rt_p90", "dist_median")
+    reference_columns = SHRINKAGE_COLUMNS
     if shrinkage_references is not None:
         if set(shrinkage_references) != set(reference_columns):
             raise ValueError("Shrinkage reference schema mismatch")
@@ -1143,6 +1175,10 @@ def main():
     train_mode = resolve_train_data_mode(args.train_data)
     out_path = player_features_path(PROCESSED_ROOT, train_mode)
     summary_path = player_features_summary_path(PROCESSED_ROOT, train_mode)
+    if train_mode == "cs2cd" and out_path.exists():
+        import hashlib
+        if hashlib.sha256(out_path.read_bytes()).hexdigest() == "de13fd65a7acf7a81ea0e517ad41ec17c1531754b1e37510c70a1912b9ac9fc6":
+            raise FileExistsError("Frozen CS2CD baseline. Build candidates in a separate NULLCS_PROCESSED_DIR with demos and stack inputs.")
     cheater_map = load_cheater_map(CHEATER_CSV)
 
     files = sorted(IN_ROOT.glob(r"*/engagement_features.parquet"))
@@ -1257,6 +1293,10 @@ def main():
     print(f"[INFO] total encounter rows: {all_encounters.height}")
 
     agg = aggregate_kill_and_encounter_frames(all_kills, all_encounters)
+    if not agg.empty:
+        shrinkage_stats_path(PROCESSED_ROOT, train_mode).write_text(
+            json.dumps(agg.attrs["shrinkage_references"], indent=2, allow_nan=False), encoding="utf-8"
+        )
     before_min_kills = int(agg.attrs.get("player_rows_before_min_kills", len(agg)))
 
     encounter_stack_path = encounter_player_feature_path(PROCESSED_ROOT, train_mode)
@@ -1294,6 +1334,7 @@ def main():
         "output_path": str(out_path),
         "cheater_csv": str(CHEATER_CSV),
         "filters": {
+            "long_range_metres": LONG_RANGE_METRES,
             "MIN_KILLS": MIN_KILLS,
             "FAST_RT_TICKS": FAST_RT_TICKS,
             "MIN_RT_EVIDENCE": MIN_RT_EVIDENCE,

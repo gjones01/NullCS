@@ -19,6 +19,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.utils.project_paths import PROCESSED_ROOT
 from src.utils.sample_weights import build_sample_weights
+from src.utils.feature_contract import eligible_players
 from src.utils.scoring import ensure_no_forbidden_features
 from src.utils.training_mode import (
     default_feature_list_path,
@@ -35,6 +36,20 @@ MODELS_ROOT.mkdir(parents=True, exist_ok=True)
 
 RANDOM_STATE = 42
 N_SPLITS = 5
+
+
+def search_space() -> dict:
+    return {
+        "n_estimators": [400, 800, 1200],
+        "max_depth": [3, 4],
+        "learning_rate": [0.03, 0.05, 0.08],
+        "subsample": [0.8, 1.0],
+        "colsample_bytree": [0.8, 1.0],
+        "min_child_weight": [3, 8],
+        "reg_lambda": [1.0, 5.0],
+        "gamma": [0.0],
+        "reg_alpha": [0.0],
+    }
 
 
 def parse_args() -> argparse.Namespace:
@@ -116,10 +131,10 @@ def main():
     df["label"] = df["label"].astype(int)
     before_n_players_rows = len(df)
     before_n_players_demos = df["demo_id"].nunique()
-    if "n_players" in df.columns:
-        df = df[df["n_players"] >= 8].copy()
+    df = eligible_players(df)
+    if len(df) < before_n_players_rows:
         print(
-            f"[INFO] n_players>=8 filter: rows {before_n_players_rows}->{len(df)} "
+            f"[INFO] eligibility filter: rows {before_n_players_rows}->{len(df)} "
             f"demos {before_n_players_demos}->{df['demo_id'].nunique()}"
         )
 
@@ -182,18 +197,7 @@ def main():
         scale_pos_weight=scale_pos_weight,
     )
 
-    param_grid = {
-        "n_estimators": [400, 800, 1200],
-        "max_depth": [3, 4],
-        "learning_rate": [0.03, 0.05, 0.08],
-        "subsample": [0.8, 1.0],
-        "colsample_bytree": [0.8, 1.0],
-        "min_child_weight": [3, 8],
-        "reg_lambda": [1.0, 5.0],
-        "gamma": [0.0],
-        "scale_pos_weight": [scale_pos_weight],
-        "reg_alpha": [0.0],
-    }
+    param_grid = {**search_space(), "scale_pos_weight": [scale_pos_weight]}
 
     fixed_params = None
     search = None

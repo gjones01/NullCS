@@ -44,11 +44,7 @@ export async function startDesktopService(): Promise<DesktopServiceStatus | null
 }
 
 export async function pickDesktopDemoFile(): Promise<string | null> {
-  try {
-    return await invoke<string | null>("desktop_pick_demo_file");
-  } catch {
-    return null;
-  }
+  return invoke<string | null>("desktop_pick_demo_file");
 }
 
 export async function openExternalUrl(url: string): Promise<boolean> {

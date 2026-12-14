@@ -13,6 +13,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.utils.scoring import top_signal_titles
+from src.utils.feature_contract import LONG_RANGE_METRES
 from src.utils.console import safe_print as _safe_print
 from src.utils.bootstrap_demo_ci import bootstrap_player_demo_ci
 from src.utils.project_paths import PROCESSED_ROOT
@@ -197,7 +198,7 @@ def build_reasons(top_row: pd.Series, eng: pd.DataFrame) -> tuple[list[dict], di
                 "title": "Prefire rate",
                 "severity": severity,
                 "summary": f"prefire_rate={prefire_rate:.2%}",
-                "why_it_matters": "Repeated first shots before visibility can be suspicious with corroborating signals.",
+                "why_it_matters": "Repeated first shots before the recorded engagement starts can be suspicious with corroborating signals.",
                 "evidence_file": "evidence_prefire.csv",
                 "confidence_note": "low confidence (rt_n<8)" if rt_low_conf else "normal",
             }
@@ -220,7 +221,7 @@ def build_reasons(top_row: pd.Series, eng: pd.DataFrame) -> tuple[list[dict], di
         )
 
     if {"distance", "rt_ticks"}.issubset(player.columns):
-        lr = player[(player["distance"].fillna(-1) >= 1500.0) & (player["rt_ticks"].notna())].copy()
+        lr = player[(player["distance"].fillna(-1) >= LONG_RANGE_METRES) & (player["rt_ticks"].notna())].copy()
         lr_rate = float((lr["rt_ticks"] <= 4).mean()) if len(lr) else 0.0
         severity = "high" if len(lr) >= 3 and lr_rate >= 0.40 else "medium" if len(lr) >= 2 and lr_rate >= 0.25 else "low"
         if rt_low_conf and severity in {"high", "medium"}:
@@ -255,6 +256,7 @@ def build_reasons(top_row: pd.Series, eng: pd.DataFrame) -> tuple[list[dict], di
         for c in [
             "round_num",
             "kill_tick",
+            "t0_front_cone",
             "t0_visible",
             "first_shot_tick",
             "rt_ticks",
@@ -273,7 +275,7 @@ def build_reasons(top_row: pd.Series, eng: pd.DataFrame) -> tuple[list[dict], di
     evidence_prefire = player[player["is_prefire"].fillna(False)].sort_values("kill_tick").head(30)[cols] if "is_prefire" in player.columns else pd.DataFrame()
     evidence_thrusmoke = player[player["is_thrusmoke"].fillna(False)].sort_values("kill_tick").head(30)[cols] if "is_thrusmoke" in player.columns else pd.DataFrame()
     evidence_long_range_fast_rt_4 = (
-        player[(player["distance"].fillna(-1) >= 1500.0) & (player["rt_ticks"].notna()) & (player["rt_ticks"] <= 4)].sort_values("kill_tick").head(30)[cols]
+        player[(player["distance"].fillna(-1) >= LONG_RANGE_METRES) & (player["rt_ticks"].notna()) & (player["rt_ticks"] <= 4)].sort_values("kill_tick").head(30)[cols]
         if {"distance", "rt_ticks"}.issubset(player.columns)
         else pd.DataFrame()
     )

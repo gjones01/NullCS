@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+from importlib.metadata import version
 import json
 from pathlib import Path
 import sys
@@ -8,7 +10,6 @@ import sys
 import numpy as np
 import pandas as pd
 from sklearn.metrics import average_precision_score, confusion_matrix, roc_auc_score
-from sklearn.model_selection import GroupKFold
 from xgboost import XGBClassifier
 
 
@@ -16,6 +17,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]  # .../main
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from scripts.nested_xgb import nested_predictions
 from src.utils.scoring import (
     apply_rt_low_evidence_downweight,
     compute_confidence_series,
@@ -26,7 +28,13 @@ from src.utils.scoring import (
     top_signal_titles,
 )
 from src.utils.project_paths import PROCESSED_ROOT
+from src.utils.metrics import (
+    demo_ranking_metrics,
+    expected_calibration_error,
+    grouped_bootstrap_ci,
+)
 from src.utils.sample_weights import build_sample_weights
+from src.utils.feature_contract import eligible_players
 from src.utils.training_mode import (
     model_artifact_paths_for_stem,
     model_artifact_paths,
@@ -41,29 +49,18 @@ MODELS_ROOT = PROCESSED_ROOT / "models"
 REPORTS_ROOT = PROCESSED_ROOT / "reports"
 REPORTS_ROOT.mkdir(parents=True, exist_ok=True)
 
-N_SPLITS = 5
-RANDOM_STATE = 42
 THRESHOLDS = [0.2, 0.3, 0.4, 0.5]
 TOPK = [1, 2, 3, 5]
-
-FALLBACK_PARAMS = dict(
-    colsample_bytree=0.8,
-    gamma=0.0,
-    learning_rate=0.03,
-    max_depth=4,
-    min_child_weight=3,
-    n_estimators=400,
-    reg_alpha=0.0,
-    reg_lambda=5.0,
-    subsample=0.8,
-)
-
 
 def parse_args():
     ap = argparse.ArgumentParser()
     ap.add_argument("--train-data", default=None, help="Training data mode: local, cs2cd, or merged.")
     ap.add_argument("--use-saved-model", action="store_true")
     ap.add_argument("--write-oof-parquet", action="store_true")
+    ap.add_argument("--checkpoint-dir", type=Path)
+    ap.add_argument("--rest-seconds", type=float, default=0.0)
+    ap.add_argument("--search-jobs", type=int, default=1)
+    ap.add_argument("--candidates", type=int, default=72)
     ap.add_argument("--ablation", action="store_true", help="Compare kill-only vs encounter+kill feature sets with grouped OOF.")
     ap.add_argument("--xgb-jobs", type=int, default=4, help="XGBoost internal parallel jobs for fold retraining.")
     ap.add_argument("--device", default="cpu", choices=["cpu", "cuda"], help="XGBoost device for fold retraining or saved-model scoring.")
@@ -87,90 +84,11 @@ def parse_args():
     return ap.parse_args()
 
 
-def _normalize_model_params(params: dict) -> dict:
-    int_keys = {"max_depth", "min_child_weight", "n_estimators"}
-    out = dict(params)
-    out.pop("scale_pos_weight", None)
-    for key, value in list(out.items()):
-        if key in int_keys:
-            out[key] = int(value)
-        else:
-            out[key] = float(value)
-    return out
-
-
-def load_best_params(best_params_path: Path, grid_results_path: Path) -> dict:
-    if best_params_path.exists():
-        payload = json.loads(best_params_path.read_text(encoding="utf-8"))
-        params = payload.get("best_params", payload)
-        if isinstance(params, dict) and params:
-            return _normalize_model_params(params)
-    if grid_results_path.exists():
-        df = pd.read_csv(grid_results_path)
-        if not df.empty:
-            if "rank_test_score" in df.columns:
-                row = df.sort_values("rank_test_score", ascending=True).iloc[0]
-            else:
-                row = df.sort_values("mean_test_score", ascending=False).iloc[0]
-            params = {}
-            for col in df.columns:
-                if col.startswith("param_") and pd.notna(row[col]):
-                    params[col[len("param_") :]] = row[col]
-            if params:
-                return _normalize_model_params(params)
-    return dict(FALLBACK_PARAMS)
-
-
-def predict_with_retrained_folds(X, y, groups, scale_pos_weight, model_params: dict, xgb_jobs: int, device: str) -> tuple[np.ndarray, np.ndarray]:
-    return predict_with_retrained_folds_weighted(X, y, groups, scale_pos_weight, model_params, xgb_jobs, device=device, sample_weight=None)
-
-
-def predict_with_retrained_folds_weighted(X, y, groups, scale_pos_weight, model_params: dict, xgb_jobs: int, device: str, sample_weight: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
-    oof = np.zeros(len(y), dtype=float)
-    fold_ids = np.full(len(y), -1, dtype=int)
-    gkf = GroupKFold(n_splits=N_SPLITS)
-    for fold, (tr_idx, te_idx) in enumerate(gkf.split(X, y, groups=groups), start=1):
-        model = XGBClassifier(
-            objective="binary:logistic",
-            eval_metric="logloss",
-            tree_method="hist",
-            device=str(device),
-            random_state=RANDOM_STATE,
-            n_jobs=int(xgb_jobs),
-            scale_pos_weight=scale_pos_weight,
-            **model_params,
-        )
-        fit_kwargs = {}
-        if sample_weight is not None:
-            fit_kwargs["sample_weight"] = sample_weight[tr_idx]
-        model.fit(X.iloc[tr_idx], y[tr_idx], **fit_kwargs)
-        oof[te_idx] = model.predict_proba(X.iloc[te_idx])[:, 1]
-        fold_ids[te_idx] = fold
-        print(f"[FOLD {fold}] done")
-    return oof, fold_ids
-
-
 def predict_with_saved_model(X, model_path: Path) -> np.ndarray:
     model = XGBClassifier()
     model.load_model(str(model_path))
     print(f"[INFO] loaded model from: {model_path}")
     return model.predict_proba(X)[:, 1]
-
-
-def expected_calibration_error(y_true: np.ndarray, p: np.ndarray, bins: int = 12) -> float:
-    edges = np.linspace(0.0, 1.0, bins + 1)
-    total = len(y_true)
-    acc = 0.0
-    for i in range(bins):
-        lo = edges[i]
-        hi = edges[i + 1]
-        mask = (p >= lo) & (p <= hi if i == bins - 1 else p < hi)
-        if not mask.any():
-            continue
-        bin_conf = float(p[mask].mean())
-        bin_acc = float(y_true[mask].mean())
-        acc += (mask.sum() / total) * abs(bin_conf - bin_acc)
-    return float(acc)
 
 
 def update_training_report(eval_summary_path: Path, train_mode: str) -> None:
@@ -230,27 +148,28 @@ def unique_preserve_order(cols: list[str]) -> list[str]:
     return list(dict.fromkeys(cols))
 
 
-def build_demo_level_summary(out: pd.DataFrame) -> dict[str, float | int]:
-    demo_rows = []
-    for demo_id, group in out.groupby("demo_id"):
-        probs = np.sort(group["risk"].values)[::-1]
-        labels_sorted = group.sort_values("risk", ascending=False)["label"].values
-        demo_rows.append(
-            {
-                "demo_id": demo_id,
-                "demo_label_any_cheater": int(group["label"].max()),
-                "max_proba": float(probs[0]) if len(probs) else 0.0,
-                "top1_has_cheater": int(labels_sorted[0] == 1) if len(labels_sorted) else 0,
-                "top3_has_cheater": int((labels_sorted[:3] == 1).any()) if len(labels_sorted) else 0,
-            }
-        )
-    demo_df = pd.DataFrame(demo_rows)
-    non_cheater_demos = demo_df[demo_df["demo_label_any_cheater"] == 0].copy()
-    positive_demos = demo_df[demo_df["demo_label_any_cheater"] == 1].copy()
+def build_demo_level_summary(
+    out: pd.DataFrame,
+    score_col: str = "proba_raw_oof",
+    tie_col: str | None = "risk",
+) -> dict[str, object]:
+    """Demo-level summary. Ranking metrics use the raw score, not the calibrated one.
+
+    Isotonic calibration collapses thousands of rows into a handful of plateaus
+    (measured: 93 distinct risk values for 6,886 rows), so the calibrated value is
+    a display probability, never the ranking key.
+    """
+    tie = tie_col if tie_col and tie_col in out.columns else None
+    ranking = demo_ranking_metrics(out, score_col=score_col, tie_col=tie, demo_score_col="risk" if "risk" in out else None)
+    max_risk = out.groupby("demo_id")["risk"].max() if "risk" in out.columns else out.groupby("demo_id")[score_col].max()
+    any_cheater = out.groupby("demo_id")["label"].max().astype(int)
+    clean = max_risk[any_cheater == 0]
     return {
-        "false_positive_non_cheater_demos_at_0_50": int((non_cheater_demos["max_proba"] >= 0.50).sum()) if not non_cheater_demos.empty else 0,
-        "cdemo_top1_rate": float(positive_demos["top1_has_cheater"].mean()) if not positive_demos.empty else 0.0,
-        "cdemo_top3_rate": float(positive_demos["top3_has_cheater"].mean()) if not positive_demos.empty else 0.0,
+        "ranking_score_column": score_col,
+        "false_positive_non_cheater_demos_at_0_50": int((clean >= 0.50).sum()) if not clean.empty else 0,
+        "cdemo_top1_rate": float(ranking.get("top1_rate", float("nan"))),
+        "cdemo_top3_rate": float(ranking.get("top3_rate", float("nan"))),
+        "ranking": ranking,
     }
 
 
@@ -258,8 +177,8 @@ def run_ablation_eval(
     df: pd.DataFrame,
     y: np.ndarray,
     groups: np.ndarray,
-    scale_pos_weight: float,
-    model_params: dict,
+    search_jobs: int,
+    candidates: int,
     xgb_jobs: int,
     device: str,
     train_mode: str,
@@ -273,13 +192,13 @@ def run_ablation_eval(
 
     for name, feature_cols in feature_sets.items():
         X = df[feature_cols].fillna(0.0).astype(float)
-        scores, fold_ids = predict_with_retrained_folds(X, y, groups, scale_pos_weight, model_params, xgb_jobs, device=device)
+        scores, calibrated, fold_ids, _ = nested_predictions(X, y, groups, None, xgb_jobs, device, search_jobs, candidates)
         out = df[["demo_id", "map_name", "attacker_steamid", "attacker_name", "label"]].copy()
         out["attacker_steamid"] = out["attacker_steamid"].astype(str).str.strip()
         out["proba_raw_oof"] = scores
         out["fold_id"] = fold_ids
         out["confidence"] = compute_confidence_series(df)
-        out["risk"] = apply_rt_low_evidence_downweight(out["proba_raw_oof"], df.get("rt_n", pd.Series([0] * len(df))))
+        out["risk"] = apply_rt_low_evidence_downweight(pd.Series(calibrated, index=df.index), df.get("rt_n", pd.Series([0] * len(df))))
         out["risk_band"] = risk_band_series(out["risk"], df.get("rt_n"), df.get("n_kills_with_rt"), out.get("confidence"))
 
         results[name] = {
@@ -352,7 +271,13 @@ def main():
     artifact_stem = str(args.artifact_stem or "").strip()
     artifact_paths = model_artifact_paths_for_stem(MODELS_ROOT, artifact_stem) if artifact_stem else model_artifact_paths(MODELS_ROOT, train_mode)
     report_suffix = f"_{artifact_stem}" if artifact_stem else ("" if train_mode == "merged" else f"_{train_mode}")
-    report_paths = report_artifact_paths_for_suffix(REPORTS_ROOT, report_suffix)
+    report_root = REPORTS_ROOT
+    if args.use_saved_model:
+        # Saved-model diagnostics must never overwrite held-out results.
+        report_root = REPORTS_ROOT / "insample"
+        report_root.mkdir(exist_ok=True)
+        artifact_paths["eval_summary"] = report_root / artifact_paths["eval_summary"].name
+    report_paths = report_artifact_paths_for_suffix(report_root, report_suffix)
 
     if not data_path.exists():
         raise FileNotFoundError(f"Training table not found for mode={train_mode}: {data_path}")
@@ -362,9 +287,9 @@ def main():
     df["label"] = df["label"].astype(int)
     before_rows = len(df)
     before_demos = df["demo_id"].nunique()
-    if "n_players" in df.columns:
-        df = df[df["n_players"] >= 8].copy()
-        print(f"[INFO] n_players>=8 filter: rows {before_rows}->{len(df)} demos {before_demos}->{df['demo_id'].nunique()}")
+    df = eligible_players(df)
+    if len(df) < before_rows:
+        print(f"[INFO] eligibility filter: rows {before_rows}->{len(df)} demos {before_demos}->{df['demo_id'].nunique()}")
 
     feature_list_path = Path(args.feature_list_path) if args.feature_list_path else artifact_paths["features"]
     feature_cols = feature_list_path.read_text(encoding="utf-8").strip().splitlines()
@@ -376,8 +301,6 @@ def main():
 
     n_neg = int((y == 0).sum())
     n_pos = int((y == 1).sum())
-    scale_pos_weight = n_neg / max(1, n_pos)
-    model_params = load_best_params(artifact_paths["best_params"], artifact_paths["grid_results"])
     upweight_positive_demos = [x.strip() for x in str(args.upweight_positive_demos or "").split(",") if x.strip()]
     sample_weight, weight_stats = build_sample_weights(df, upweight_positive_demos, float(args.positive_demo_weight))
     if upweight_positive_demos and float(args.positive_demo_weight) != 1.0:
@@ -387,8 +310,9 @@ def main():
         )
 
     if args.ablation:
-        return run_ablation_eval(df, y, groups, scale_pos_weight, model_params, args.xgb_jobs, args.device, train_mode)
+        return run_ablation_eval(df, y, groups, args.search_jobs, args.candidates, args.xgb_jobs, args.device, train_mode)
 
+    fold_records = []
     if args.use_saved_model:
         scores = predict_with_saved_model(X, artifact_paths["model"])
         fold_ids = np.full(len(y), -1, dtype=int)
@@ -396,15 +320,9 @@ def main():
         raw_score_col = "proba_cheater_insample"
     else:
         print("[INFO] Default mode: computing grouped OOF predictions with fold retraining.")
-        scores, fold_ids = predict_with_retrained_folds_weighted(
-            X,
-            y,
-            groups,
-            scale_pos_weight,
-            model_params,
-            args.xgb_jobs,
-            args.device,
-            sample_weight=sample_weight,
+        scores, calibrated, fold_ids, fold_records = nested_predictions(
+            X, y, groups, sample_weight, args.xgb_jobs, args.device, args.search_jobs, args.candidates,
+            checkpoint_dir=args.checkpoint_dir, rest_seconds=args.rest_seconds,
         )
         mode = "oof"
         raw_score_col = "proba_raw_oof"
@@ -423,11 +341,11 @@ def main():
     out["y_true"] = out["label"].astype(int)
     out["confidence"] = compute_confidence_series(out)
 
-    calibrator = load_calibrator(model_path=artifact_paths["model"])
-    out["proba_calibrated"] = np.nan
-    if calibrator is not None:
-        out["proba_calibrated"] = maybe_calibrate(out[raw_score_col], calibrator)
-        print("[INFO] applied calibrator.")
+    if mode == "oof":
+        out["proba_calibrated"] = calibrated
+    else:
+        calibrator = load_calibrator(model_path=artifact_paths["model"])
+        out["proba_calibrated"] = maybe_calibrate(out[raw_score_col], calibrator) if calibrator is not None else np.nan
 
     risk_base = out["proba_calibrated"].copy()
     missing = risk_base.isna()
@@ -437,7 +355,7 @@ def main():
     out["rt_reason_confidence"] = np.where(out.get("rt_n", pd.Series([0] * len(out))).fillna(0).astype(float) < 8, "low", "normal")
     out["top_reasons"] = out.apply(lambda r: json.dumps(top_signal_titles(r, top_k=3)), axis=1)
 
-    out_sorted = out.sort_values("risk", ascending=False)
+    out_sorted = out.sort_values([raw_score_col, "risk"], ascending=False, kind="stable")
     out_sorted.to_csv(report_paths["ranked_player_oof"], index=False)
     print(f"[OK] wrote {report_paths['ranked_player_oof']}")
 
@@ -459,7 +377,7 @@ def main():
     demo_rows = []
     for demo_id, group in out.groupby("demo_id"):
         probs = np.sort(group["risk"].values)[::-1]
-        labels_sorted = group.sort_values("risk", ascending=False)["label"].values
+        labels_sorted = group.sort_values([raw_score_col, "risk"], ascending=False, kind="stable")["label"].values
         row = {
             "demo_id": demo_id,
             "map_name": group["map_name"].iloc[0],
@@ -480,7 +398,7 @@ def main():
 
     misses = []
     for demo_id in [d for d in demo_df["demo_id"].tolist() if str(d).lower().startswith(("cdemo", "cs2cd_with_cheater_present", "cs2cd_with_"))]:
-        group = out[out["demo_id"] == demo_id].sort_values("risk", ascending=False).copy()
+        group = out[out["demo_id"] == demo_id].sort_values([raw_score_col, "risk"], ascending=False, kind="stable").copy()
         if group.empty or int((group["label"] == 1).any()) == 0:
             continue
         top1 = group.iloc[0]
@@ -502,12 +420,23 @@ def main():
 
     non_cheater_demos = demo_df[demo_df["demo_label_any_cheater"] == 0].copy()
     false_positive_non_cheater_demos = int((non_cheater_demos["max_proba"] >= 0.50).sum()) if not non_cheater_demos.empty else 0
-    positive_demos = demo_df[demo_df["demo_label_any_cheater"] == 1].copy()
-    top1_rate = float(positive_demos["top1_has_cheater"].mean()) if not positive_demos.empty else 0.0
-    top3_rate = float(positive_demos["top3_has_cheater"].mean()) if not positive_demos.empty else 0.0
 
     raw_probs = np.asarray(out[raw_score_col].astype(float))
     cal_probs = np.asarray(out["proba_calibrated"].fillna(out[raw_score_col]).astype(float))
+    ranking = demo_ranking_metrics(out, score_col=raw_score_col, tie_col="risk", demo_score_col="risk")
+    ranking_ci = grouped_bootstrap_ci(out, score_col=raw_score_col, n_boot=500, tie_col="risk", demo_score_col="risk")
+    top1_rate = float(ranking.get("top1_rate", float("nan")))
+    top3_rate = float(ranking.get("top3_rate", float("nan")))
+    print(
+        f"[RANK] top1={top1_rate:.3f} (chance {ranking.get('top1_random_baseline', float('nan')):.3f}) "
+        f"mrr={ranking.get('mrr', float('nan')):.3f} demo_auc={ranking.get('demo_auc', float('nan')):.3f}"
+    )
+    for stratum_name, stratum in (ranking.get("stratified") or {}).items():
+        print(
+            f"  positives={stratum_name}: demos={stratum['demos']} "
+            f"top1={stratum['top1_rate']:.3f} chance={stratum['top1_random_baseline']:.3f}"
+        )
+
     summary = {
         "train_data_mode": train_mode,
         "summary_path": str(artifact_paths["eval_summary"]),
@@ -520,16 +449,31 @@ def main():
         "cdemo_top1_rate": top1_rate,
         "cdemo_top3_rate": top3_rate,
         "false_positive_non_cheater_demos_at_0_50": false_positive_non_cheater_demos,
+        "ranking": ranking,
+        "ranking_ci": ranking_ci,
         "ece_raw": expected_calibration_error(y, raw_probs),
         "ece_calibrated": expected_calibration_error(y, cal_probs),
+        "calibration_method_eval": "outer-fold isotonic on inner OOF scores" if mode == "oof" else "saved calibrator (in-sample)",
+        "evaluation_mode": mode,
+        "folds": fold_records,
+        "feature_count": len(feature_cols),
+        "feature_list_sha256": hashlib.sha256(feature_list_path.read_bytes()).hexdigest(),
+        "table_sha256": hashlib.sha256(data_path.read_bytes()).hexdigest(),
+        "environment": {pkg: version(pkg) for pkg in ("xgboost", "scikit-learn", "torch", "numpy", "pandas")},
+        "candidates": args.candidates,
+        "device": args.device,
+        "xgb_jobs": args.xgb_jobs,
         "upweight_positive_demos": upweight_positive_demos,
         "positive_demo_weight": float(args.positive_demo_weight),
         "weight_stats": weight_stats,
+        "thresholds_score_column": "risk",
         "thresholds": {},
     }
     for thr in THRESHOLDS:
-        pred = (scores >= thr).astype(int)
-        tn, fp, fn, tp = confusion_matrix(y, pred).ravel()
+        # Thresholds describe the score the product actually ranks by (`risk`),
+        # not the raw model output.
+        pred = (out["risk"].to_numpy(dtype=float) >= thr).astype(int)
+        tn, fp, fn, tp = confusion_matrix(y, pred, labels=[0, 1]).ravel()
         summary["thresholds"][str(thr)] = {
             "tp": int(tp),
             "fp": int(fp),

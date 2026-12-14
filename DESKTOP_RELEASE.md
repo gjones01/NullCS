@@ -1,5 +1,63 @@
 # NullCS desktop beta
 
+## 0.1.0-beta.3 - December 14, 2026
+
+Beta.3 ships demoparser2 0.42.2 for Windows x64. Its CPython 3.13 wheel was
+checked against the PyPI SHA-256 `bf553070c72dc992d9c0e5a3961864ae0ba66920402e07c6de99f3325ec0b406`.
+The full patch-14153 sentinel parse covered 1,089,620 rows. Two decorative
+weapon-inspection flags were absent. All required model inputs were available.
+This check cannot establish parser behaviour on every patch.
+
+The eight beta.2 model files remain unchanged. The model archive now includes
+`player_features_cs2cd_shrinkage.json`. Place it under `main/data/processed`,
+one level above the eight files under `models`. The installer already contains
+these files. The shared eligibility gate requires eight valid attackers and
+five kills with timing per ranked player. Rankings can change when those gates,
+the shared shrinkage statistics or the parser affect inputs. New long-range
+feature builds use 38.1 m. The shipped model retains its historical cutoff.
+See [methodology](METHODOLOGY.md) for the limits of the frozen training data.
+
+The client checks progress every 700 ms when visible and less often while hidden.
+It avoids rerendering unchanged stages. File selection and engine health checks
+run off the UI thread. The packaged analysis worker runs below normal Windows
+priority with modest thread defaults. The app displays elapsed time during
+startup and analysis. The packaged one-file runtime still has cold extraction
+costs, particularly on the first launch.
+
+The release-branch Python and API suite passed 124 tests. On a real demo the
+packaged runtime and source returned identical ten-player ranked CSVs with
+calibration and all 449 features. The run-specific SHA-256 was
+`41d4745cc036403f22338c4c9929c66a60c67a272bedfe589d3a556baa72171c`.
+The hash includes paths and a job ID. The desktop build verifies both the
+source and copied payload against a manifest. Use `-VerifyOnly` with
+`main/ui/web/scripts/prepare-desktop-backend.ps1` to check an existing build.
+
+This is an **unsigned community beta** with manual updates. The local build
+used the existing research dependencies with an isolated parser wheel.
+The separate signed-release environment was unavailable. Its dependency lock
+differs from the local build. Consult the attached dependency inventory for
+the actual versions. The historical calibration artifact was serialized with
+scikit-learn 1.7.1 and loaded with 1.9.0. Clean-machine installation and
+uninstallation remain unverified. Download only from the project release
+and keep Windows protections enabled. Check the installer against SHA256SUMS.txt.
+
+The beta.3 installer is `NullCS_0.1.0-beta.3_x64-setup.exe` (379,307,221 bytes).
+Its SHA-256 is `e373543e5aa69c98d9a2e25b2a4db6e53f3ba763b7235f353ecdb6dab5e03d0d`.
+The native executable pins manifest `9e78ab2271886f44edfcf50de9024ae01d90fa0e16495ef041561fa0834d92fe`.
+All 73 payload records verified, including 71 source files. Four Rust tests passed.
+
+An initial native test encountered a transient result fetch failure after the
+worker saved its output. The final client retries reads up to three attempts
+and offers manual report reload after a failed read. A WebView test dropped
+the first result request. The report appeared after one submission and two
+reads. Ten players, chart keyboard navigation and score switching passed
+without page errors. Across 488 samples in that run, a 100 ms timer fired at
+108.6 ms at the 95th percentile, with a maximum interval of 170.6 ms.
+The click-through check took about 50 seconds. Timing varies by machine,
+demo and background load. This timer measures WebView scheduling, not frame rate.
+
+Earlier entries below describe earlier builds.
+
 ## 0.1.0-beta.2 — score context and report charts
 
 This update changes presentation only: direct project wording, interactive player score bars, and an anonymous histogram of the historical CS2CD player-model out-of-fold predictions. The original parser, features, models, calibration, scoring, and ranking are unchanged; the frozen backend is reused after all 61 manifest hashes and packaged Python sources were checked against this checkout.

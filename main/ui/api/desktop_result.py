@@ -53,6 +53,9 @@ def read_result(root: Path, job: str, filename: str) -> dict:
     warnings.append('Calibrated estimates reflect the research sample, not a validated chance of cheating in this match.')
     if trace.get('model_sha256') == 'f9016d95a144e1004f40c01f15b86879d9d9101cdda4659acaa261ac80610ea8':
         warnings.append('The released CNN differs from the neural model used to create the ranking model\'s training features. Older test results do not establish this release\'s accuracy.')
+    dropped = manifest.get("eligibility", {}).get("dropped_players", [])
+    if dropped:
+        warnings.append(f"{len(dropped)} attackers had fewer than 5 kills with timing and were excluded.")
     if not trace.get('calibration_used'):
         warnings.append('Calibration is unavailable for this model; no calibrated estimate is shown.')
     log_path = root / 'logs' / 'pipeline.log'

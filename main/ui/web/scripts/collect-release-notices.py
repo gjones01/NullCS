@@ -37,7 +37,13 @@ def collect():
         records.append(dict(ecosystem=ecosystem, name=name, version=version,
                             license=license_name, notices=copied))
 
+    seen = set()
     for dist in distributions():
+        # Record the distribution Python resolves first when build paths overlap.
+        key = re.sub(r"[-_.]+", "-", dist.metadata["Name"]).lower()
+        if key in seen:
+            continue
+        seen.add(key)
         paths = [Path(dist.locate_file(f)) for f in (dist.files or []) if is_notice(Path(f))]
         fallback = WEB / 'licenses' / (dist.metadata['Name'].lower() + '-LICENSE.txt')
         if fallback.is_file():

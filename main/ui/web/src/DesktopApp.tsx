@@ -25,9 +25,24 @@ const glossary = [
 const score = (value: number | null) => value === null || !Number.isFinite(value) ? '-' : (value * 100).toFixed(1);
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 
+function ElapsedTime() {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const started = performance.now();
+    const id = window.setInterval(() => {
+      if (!document.hidden) setSeconds(Math.floor((performance.now() - started) / 1000));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+  return <span role="timer" aria-live="off" style={{ fontVariantNumeric: 'tabular-nums' }}>
+    {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')} elapsed
+  </span>;
+}
+
 export default function DesktopApp() {
   const [engine, setEngine] = useState('Starting local engine');
   const [ready, setReady] = useState(false);
+  const [picking, setPicking] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [path, setPath] = useState('');
@@ -78,7 +93,10 @@ export default function DesktopApp() {
         const health = await getHealth(); maxBytes.current = health.max_upload_bytes || 1024 ** 3;
         setReady(true); readyRef.current = true; setEngine('Local engine ready');
       } catch (e) { setError(message(e)); setEngine('Engine unavailable'); }
-    })().finally(() => { starting.current = null; });
+    })().catch(e => {
+      setEngine('Engine unavailable');
+      setError(message(e));
+    }).finally(() => { starting.current = null; });
     return starting.current;
   }
 
@@ -101,7 +119,7 @@ export default function DesktopApp() {
   function choose(value: string) {
     if (busyRef.current) return;
     if (!value.toLowerCase().endsWith('.dem')) { setError('Choose a Counter-Strike 2 .dem file.'); return; }
-    setPath(value); setError(''); setResult(null); setStatus(null);
+    setPath(value); setJob(''); setError(''); setResult(null); setStatus(null);
   }
   useEffect(() => {
     if (!isDesktopShell()) return;
@@ -118,6 +136,20 @@ export default function DesktopApp() {
     return () => { disposed = true; unlisten?.(); };
   }, []);
 
+  async function pickDemo() {
+    if (picking || busyRef.current) return;
+    setPicking(true);
+    chime();
+    try {
+      const selected = await pickDesktopDemoFile();
+      if (selected) choose(selected);
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setPicking(false);
+    }
+  }
+
   async function analyze() {
     if (!readyRef.current || busyRef.current || updating || !path) return;
     chime(); setJob(''); setStatus(null); busyRef.current = true; setBusy(true); setError(''); setResult(null);
@@ -127,14 +159,23 @@ export default function DesktopApp() {
   useEffect(() => {
     if (!job || !busy) return;
     let disposed = false; let timer: number; let failures = 0;
+    let completed = status?.demo_id === job && status.state === 'done';
     const poll = async () => {
       try {
-        const next = await getStatus(job); if (disposed) return;
-        failures = 0; setStatus(next);
-        if (next.state === 'error') throw new Error(next.error || 'Analysis failed. Try the latest client or another demo.');
-        if (next.state === 'done') {
+        if (!completed) {
+          const next = await getStatus(job); if (disposed) return;
+          failures = 0;
+          setStatus(prev => prev?.state === next.state && prev.stage === next.stage &&
+            prev.stage_index === next.stage_index ? prev : next);
+          if (next.state === 'error') {
+            setError(next.error || 'Analysis failed. Try the latest client or another demo.');
+            setBusy(false); busyRef.current = false; return;
+          }
+          completed = next.state === 'done';
+        }
+        if (completed) {
           const response = await fetch(`${getApiBaseUrl()}/desktop/demo/${encodeURIComponent(job)}/result`, { headers: { 'X-NULLCS-KEY': getApiAccessToken() }, signal: AbortSignal.timeout(30000) });
-          if (!response.ok) throw new Error('The result could not be read. Retry this demo.');
+          if (!response.ok) throw new Error('The saved report could not be loaded.');
           const data = await response.json() as Result;
           if (disposed) return;
           setResult(data); setBusy(false); busyRef.current = false; return;
@@ -142,14 +183,16 @@ export default function DesktopApp() {
       } catch (e) {
         if (disposed) return;
         failures++;
-        // Explicit pipeline errors terminate immediately; transient connection failures get retries.
-        if (failures >= 3 || (e instanceof Error && !e.message.includes('unavailable'))) {
-          setError(message(e)); setBusy(false); busyRef.current = false;
-          if (message(e).includes('unavailable')) { setReady(false); readyRef.current = false; setEngine('Engine unavailable'); }
+        // Retry idempotent reads only. Never submit the demo a second time.
+        if (failures >= 3) {
+          setError(completed ? 'Analysis finished, but the report could not be loaded.' : message(e));
+          setBusy(false); busyRef.current = false;
+          if (!completed && message(e).includes('unavailable')) { setReady(false); readyRef.current = false; setEngine('Engine unavailable'); }
           return;
         }
       }
-      timer = window.setTimeout(poll, 2500);
+      // Keep one request in flight and avoid background refresh churn.
+      timer = window.setTimeout(poll, document.hidden ? 3000 : failures ? 1500 : 700);
     };
     void poll(); return () => { disposed = true; clearTimeout(timer); };
   }, [job, busy]);
@@ -169,6 +212,7 @@ export default function DesktopApp() {
     catch { setError('The report could not be saved. Try another location.'); }
   }
 
+  const startingEngine = !ready && !error && engine !== 'Desktop preview';
   return <div className="desktop-shell">
     <DesktopAtmosphere paused={!motion || busy || updating} />
     <header className="app-bar"><a className="wordmark" href="#workspace"><svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true"><circle cx="14" cy="14" r="11" fill="none" stroke="currentColor" /><circle cx="14" cy="14" r="4" fill="currentColor" /></svg> <span>NULLCS<small>LOCAL DEMO ANALYSIS</small></span></a>
@@ -180,18 +224,24 @@ export default function DesktopApp() {
       </section>
       <p className="beta-note"><b>BETA</b> Models will keep improving with newer data. Scores support human review, never automatic bans.</p>
       {update?.version && <aside className="update-notice" role="status"><strong>NullCS {update.version} is available.</strong> Update for the latest parser and model fixes. <a href="#client-updates">Review update</a></aside>}
-      {error && <div className="error-box" role="alert">{error}</div>}
+      {error && <div className="error-box" role="alert">{error}
+          {job && status?.state === 'done' && !result && !busy && <button disabled={updating} onClick={() => {
+            busyRef.current = true; setError(''); setBusy(true);
+          }}>Reload report</button>}
+        </div>}
       <section className="analysis-grid">
         <div className={`glass intake ${dragging ? 'dragging' : ''}`}>
           <div className="drop-icon" aria-hidden="true">&#8593;</div><p className="eyebrow">01 / SELECT A REPLAY</p>
           <h2>{path ? path.split(/[\\/]/).pop() : 'Your next match review'}</h2>
           <p>Drop one .dem file here, or choose it below.<br />Up to {(maxBytes.current / 1024 ** 3).toFixed(0)} GiB  /  Counter-Strike 2</p>
-          <div className="button-row"><button disabled={!ready || busy || updating} onClick={async () => { chime(); const selected = await pickDesktopDemoFile(); if (selected) choose(selected); }}>Choose demo</button><button className="primary" disabled={!ready || !path || busy || updating} onClick={() => void analyze()}>{busy ? 'Analyzing...' : 'Analyze demo'}</button></div>
+          <div className="button-row"><button disabled={!isDesktopShell() || busy || updating || picking} onClick={() => void pickDemo()}>Choose demo</button><button className="primary" disabled={!ready || !path || busy || updating || picking} onClick={() => void analyze()}>{busy ? 'Analyzing...' : 'Analyze demo'}</button></div>
           <small>Only analyze demos you have permission to use. Local reports stay on this computer.</small>
         </div>
-        <div className="glass progress-card" aria-live="polite"><p className="eyebrow">02 / ANALYSIS</p><h2>{result ? 'Your report is ready.' : busy ? status?.stage || 'Preparing demo' : status?.state === 'error' ? 'Analysis stopped.' : 'Ready when you are.'}</h2>
+        <div className="glass progress-card" aria-live="polite"><p className="eyebrow">02 / ANALYSIS</p><h2>{result ? 'Your report is ready.' : busy ? status?.state === 'done' ? 'Loading report' : status?.stage || 'Preparing demo' : status?.state === 'done' ? 'Analysis complete' : status?.state === 'error' ? 'Analysis stopped.' : startingEngine ? 'Starting the local engine' : !ready ? 'Check the engine status' : 'Ready when you are.'}</h2>
           <ol>{['Parsing', 'Feature processing', 'Temporal inference', 'Scoring', 'Results ready'].map((label, i) => <li key={label} className={(status?.stage_index || 0) >= i + 1 ? 'reached' : ''}><span>{String(i + 1).padStart(2, '0')}</span>{label}</li>)}</ol>
-          <small>{busy ? 'Stages follow the engine. Large demos can take longer. Keep NullCS open.' : 'Results appear after the pipeline finishes. No estimated progress percentages.'}</small>
+          <small>{busy ? <><ElapsedTime /> &middot; Keep NullCS open while your demo is analyzed.</>
+            : startingEngine ? <><ElapsedTime key="boot" /> &middot; The first launch can take a minute. You can choose a demo while you wait.</>
+            : result ? 'Analysis complete. Scroll down to review players.' : 'Progress follows the stages reported by the local engine.'}</small>
         </div>
       </section>
       {result && <section className="glass results" aria-labelledby="results-title"><div className="result-heading"><div><p className="eyebrow">03 / MATCH REPORT</p><h2 id="results-title">Start your review here.</h2><p>{result.filename}  /  {result.map_name}  /  {result.players.length} players</p></div><button className="primary" onClick={exportReport}>Save simple report</button></div>

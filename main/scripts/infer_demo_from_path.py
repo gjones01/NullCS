@@ -34,9 +34,10 @@ from src.utils.scoring import (
     top_signal_titles,
 )
 from src.utils.model_registry import resolve_model_artifacts
+from src.utils.feature_contract import eligible_players, inference_eligibility
 from src.utils.console import safe_print as _safe_print
 from src.utils.parquet_io import write_df_to_parquet
-from src.utils.project_paths import DEMOS_ROOT, MODELS_ROOT, PARSE_ZIPS_ROOT, PROCESSED_ROOT, REPORTS_ROOT
+from src.utils.project_paths import DEMOS_ROOT, MODELS_ROOT, PROCESSED_ROOT, REPORTS_ROOT
 
 
 def parse_args() -> argparse.Namespace:
@@ -173,16 +174,20 @@ def aggregate_single_demo_features(demo_id: str, eng_path: Path, encounter_path:
                 encounter_df["attacker_name"] = ""
 
     agg = agg_mod.aggregate_kill_and_encounter_frames(df, encounter_df)
+    agg = eligible_players(agg)
+    audit = inference_eligibility(df, agg)
+    if audit["dropped_players"]:
+        _safe_print(f"[INFO] eligibility: {audit}")
     if agg.empty:
         raise RuntimeError(
-            f"No players pass MIN_KILLS={agg_mod.MIN_KILLS} in demo {demo_id}. "
+            f"No eligible players in demo {demo_id} (minimum 8 attackers, {agg_mod.MIN_KILLS} timed kills). "
             "Cannot score with training-compatible features."
         )
     return agg
 
 
 def score_demo(agg: pd.DataFrame, model_artifact: str | None = None) -> pd.DataFrame:
-    requested_model = model_artifact or os.environ.get("CLARITY_MODEL_ARTIFACT")
+    requested_model = model_artifact or os.environ.get("NULLCS_MODEL_ARTIFACT") or os.environ.get("CLARITY_MODEL_ARTIFACT")
     model_path, features_path = resolve_model_artifacts(MODELS_ROOT, requested_model)
     feature_cols = features_path.read_text(encoding="utf-8").strip().splitlines()
     ensure_no_forbidden_features(feature_cols, str(features_path))
@@ -207,7 +212,7 @@ def score_demo(agg: pd.DataFrame, model_artifact: str | None = None) -> pd.DataF
     ranked["attacker_steamid"] = ranked["attacker_steamid"].astype(str).str.strip()
     ranked["proba_cheater_infer"] = proba
     ranked["confidence"] = compute_confidence_series(ranked)
-    calibrator = load_calibrator()
+    calibrator = load_calibrator(model_path=model_path)
     ranked["proba_calibrated"] = np.nan
     if calibrator is not None:
         ranked["proba_calibrated"] = maybe_calibrate(ranked["proba_cheater_infer"], calibrator)
@@ -215,7 +220,12 @@ def score_demo(agg: pd.DataFrame, model_artifact: str | None = None) -> pd.DataF
     miss = risk_base.isna()
     risk_base.loc[miss] = ranked.loc[miss, "proba_cheater_infer"].astype(float)
     ranked["risk"] = apply_rt_low_evidence_downweight(risk_base, ranked.get("rt_n", pd.Series([0] * len(ranked))))
-    ranked["risk_band"] = risk_band_series(ranked["risk"])
+    ranked["risk_band"] = risk_band_series(
+        ranked["risk"],
+        ranked.get("rt_n"),
+        ranked.get("n_kills_with_rt"),
+        ranked.get("confidence"),
+    )
     ranked["rt_reason_confidence"] = np.where(ranked.get("rt_n", pd.Series([0] * len(ranked))).fillna(0).astype(float) < 8, "low", "normal")
     ranked["ci_low"] = np.nan
     ranked["ci_high"] = np.nan
@@ -250,23 +260,45 @@ def run_explain(demo_id: str, steamid: str | None) -> None:
         raise RuntimeError(f"Explain command failed with exit code {res.returncode}")
 
 
+def build_pipeline_command(dem_path: Path, demo_id: str, out_dir: Path, model_artifact: str | None = None) -> list[str]:
+    cmd = [
+        sys.executable,
+        "-u",
+        str(PROJECT_ROOT / "scripts" / "run_infer_pipeline.py"),
+        "--dem_path",
+        str(dem_path),
+        "--demo_id",
+        demo_id,
+        "--out_dir",
+        str(out_dir),
+    ]
+    if model_artifact:
+        cmd.extend(["--model-artifact", str(model_artifact)])
+    return cmd
+
+
 def main() -> int:
+    """Score one raw demo through the single canonical inference path.
+
+    This entry point used to parse with awpy and score without encounter
+    windows, so 348 of the 449 contract features were zero-filled and the
+    calibrator came from a different model. It now delegates to
+    run_infer_pipeline.py (demoparser2, encounter model, pinned model artifact
+    and its sibling calibrator).
+    """
     args = parse_args()
     dem_path = Path(args.dem).expanduser().resolve()
     if not dem_path.exists() or dem_path.suffix.lower() != ".dem":
         raise FileNotFoundError(f"Expected an existing .dem file path, got: {dem_path}")
 
     demo_id = make_demo_id(dem_path)
-    zip_path = PARSE_ZIPS_ROOT / f"{demo_id}.zip"
+    cmd = build_pipeline_command(dem_path, demo_id, PROCESSED_ROOT, args.model_artifact)
+    _safe_print(f"[RUN] {' '.join(cmd)}")
+    completed = subprocess.run(cmd, check=False)
+    if completed.returncode != 0:
+        raise RuntimeError(f"Canonical inference pipeline failed with exit code {completed.returncode}")
 
-    parse_dem_to_zip(dem_path, zip_path)
-    eng_path = build_engagement_for_demo(demo_id, zip_path)
-    agg = aggregate_single_demo_features(demo_id, eng_path)
-    ranked = score_demo(agg, model_artifact=args.model_artifact)
-    global_ranked, demo_ranked = write_ranked_outputs(demo_id, ranked)
-
-    _safe_print(f"[OK] wrote inference ranked CSV: {demo_ranked}")
-    _safe_print(f"[OK] refreshed explain source CSV: {global_ranked}")
+    _safe_print(f"[OK] wrote inference ranked CSV: {REPORTS_ROOT / demo_id / 'ranked_players_infer.csv'}")
     run_explain(demo_id, args.steamid)
     _safe_print(f"[DONE] reports at: {REPORTS_ROOT / demo_id}")
     return 0

@@ -57,7 +57,7 @@ def main() -> int:
         from importlib.metadata import version
         for package in ("demoparser2", "xgboost", "pandas"):
             version(package)  # Reports must retain dependency provenance when frozen.
-        print("Packaged runtime imports passed", flush=True)
+        print(f"Packaged runtime imports passed (demoparser2 {version('demoparser2')})", flush=True)
         return 0
     # Forward research CLI options unchanged. argparse REMAINDER does not accept
     # a leading --dem_path without a separator, which broke the packaged route.

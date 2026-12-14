@@ -7,11 +7,12 @@ import numpy as np
 import pandas as pd
 
 from src.utils.project_paths import MODELS_ROOT
+from src.utils.model_registry import default_model_stem
 
 
 MODELS_DIR = MODELS_ROOT
-CALIBRATOR_PATH = MODELS_DIR / "calibration_isotonic.pkl"
-CALIBRATION_SUMMARY_PATH = MODELS_DIR / "calibration_summary.json"
+CALIBRATOR_PATH = MODELS_DIR / f"{default_model_stem()}_calibration.pkl"
+CALIBRATION_SUMMARY_PATH = MODELS_DIR / f"{default_model_stem()}_calibration_summary.json"
 
 FORBIDDEN_FEATURE_COLS = {
     "label",

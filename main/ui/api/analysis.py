@@ -296,6 +296,10 @@ class AnalysisService:
                           calibrated_probability=None if pd.isna(record.get('proba_calibrated')) else float(record['proba_calibrated']),
                           explanation={"state": "unavailable", "error": None})
         warnings = []
+        dropped = manifest.get("eligibility", {}).get("dropped_players", [])
+        if dropped:
+            warnings.append({"code": "insufficient_timed_kills",
+                             "message": f"{len(dropped)} attackers had fewer than 5 kills with timing and were excluded."})
         if not trace.get('calibration_used'):
             warnings.append({"code": "calibration_unavailable", "message": "The selected model has no calibration artifact. Scores are uncalibrated; existing low-evidence adjustments still apply."})
         log = (root / "logs/pipeline.log").read_text(encoding='utf8', errors='replace')

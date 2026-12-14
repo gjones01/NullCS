@@ -36,6 +36,13 @@ export default function AnalyzePage() {
               </button>
             )}
           </div>
+          {download === publishedRelease.downloadUrl && (
+            <details className="download-status">
+              <summary>Version {publishedRelease.version} &middot; Checksum</summary>
+              <p>Compare this SHA-256 with the downloaded installer.</p>
+              <code style={{ overflowWrap: "anywhere" }}>{publishedRelease.sha256}</code>
+            </details>
+          )}
           <p className="download-status">
             {download
               ? "Community beta: this Windows installer is unsigned and may show an unknown-publisher warning. Download only from the linked GitHub release; do not disable security protections."

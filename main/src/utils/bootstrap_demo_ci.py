@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 from xgboost import XGBClassifier
 
+import os
 import sys
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]  # .../main
@@ -14,11 +15,15 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 from src.features import aggregate_player_features as agg_mod
 from src.utils.project_paths import MODELS_ROOT
+from src.utils.feature_contract import model_distance_threshold, LONG_RANGE_METRES
+from src.utils.model_registry import resolve_model_artifacts
 from src.utils.scoring import ensure_no_forbidden_features, load_calibrator
 
 
-FEATURES_PATH = MODELS_ROOT / "xgb_player_level_features.txt"
-MODEL_PATH = MODELS_ROOT / "xgb_player_level_gridcv.json"
+def _resolve_artifacts(model_artifact: str | None = None) -> tuple[Path, Path]:
+    """The deployed model and its feature contract (never a hardcoded legacy stem)."""
+    requested = model_artifact or os.environ.get("NULLCS_MODEL_ARTIFACT")
+    return resolve_model_artifacts(MODELS_ROOT, requested)
 
 
 @dataclass
@@ -30,7 +35,7 @@ class BootstrapCIResult:
     n_boot: int
 
 
-def _aggregate_one_player_from_events(events: pd.DataFrame, demo_id: str, player_row: pd.Series) -> pd.DataFrame:
+def _aggregate_one_player_from_events(events: pd.DataFrame, demo_id: str, player_row: pd.Series, long_range_metres: float = LONG_RANGE_METRES) -> pd.DataFrame:
     d = events.copy()
     d["demo_id"] = demo_id
     d["label"] = int(player_row.get("label", 0))
@@ -52,7 +57,7 @@ def _aggregate_one_player_from_events(events: pd.DataFrame, demo_id: str, player
             d[col] = default
 
     key_cols = ["demo_id", "map_name", "attacker_steamid", "attacker_name", "label"]
-    rows = [agg_mod.build_row(g) for _, g in d.groupby(key_cols, sort=False)]
+    rows = [agg_mod.build_row(g, long_range_metres) for _, g in d.groupby(key_cols, sort=False)]
     agg = pd.DataFrame(rows)
 
     n_players = max(1, int(player_row.get("n_players", 10)))
@@ -100,12 +105,21 @@ def bootstrap_player_demo_ci(
     n_boot: int = 100,
     random_state: int = 42,
 ) -> BootstrapCIResult:
-    feature_cols = [x for x in FEATURES_PATH.read_text(encoding="utf-8").splitlines() if x.strip()]
-    ensure_no_forbidden_features(feature_cols, str(FEATURES_PATH))
+    """Resample one player's kills and report the spread of the calibrated score.
+
+    Known limitation: lobby-relative features (``*_pct``/``*_z``) are inherited
+    from the ranked row rather than recomputed, so this interval covers kill
+    sampling noise only - it is not a confidence interval for the player's rank
+    in a different lobby.
+    """
+    model_path, features_path = _resolve_artifacts()
+    feature_cols = [x for x in features_path.read_text(encoding="utf-8").splitlines() if x.strip()]
+    ensure_no_forbidden_features(feature_cols, str(features_path))
 
     xgb_model = XGBClassifier()
-    xgb_model.load_model(str(MODEL_PATH))
-    calibrator = load_calibrator()
+    xgb_model.load_model(str(model_path))
+    calibrator = load_calibrator(model_path=model_path)
+    long_range_metres = model_distance_threshold(model_path)
 
     p = engagement_df.copy()
     p["attacker_steamid"] = p["attacker_steamid"].astype(str).str.strip()
@@ -118,13 +132,16 @@ def bootstrap_player_demo_ci(
     for _ in range(int(max(10, n_boot))):
         idx = rng.integers(0, len(p), size=len(p))
         sampled = p.iloc[idx].copy()
-        agg = _aggregate_one_player_from_events(sampled, demo_id=demo_id, player_row=ranked_row)
+        agg = _aggregate_one_player_from_events(sampled, demo_id=demo_id, player_row=ranked_row, long_range_metres=long_range_metres)
         row = ranked_row.to_frame().T.copy()
         for c in agg.columns:
             row[c] = agg.iloc[0][c]
-        for c in feature_cols:
-            if c not in row.columns:
-                row[c] = np.nan
+        missing = [c for c in feature_cols if c not in row.columns]
+        if missing:
+            raise ValueError(
+                f"Ranked row is missing {len(missing)} contract features (first: {missing[:5]}); "
+                "the bootstrap CI must use the same feature contract as the scored model."
+            )
         X = row[feature_cols].apply(pd.to_numeric, errors="coerce").fillna(0.0).astype(float)
         raw = float(xgb_model.predict_proba(X)[:, 1][0])
         if calibrator is None:

@@ -286,14 +286,17 @@ fn copy_dir_missing(src: &Path, dst: &Path) -> std::io::Result<()> {
   Ok(())
 }
 
-fn prepare_desktop_data(repo_root: &Path) -> Result<Option<PathBuf>, String> {
-  let Some(data_dir) = app_data_dir() else {
+fn prepare_desktop_data(repo_root: &Path, data_dir: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+  let Some(data_dir) = data_dir else {
     return Ok(None);
   };
   let processed_dir = data_dir.join("processed");
   let models_src = repo_root.join("main").join("data").join("processed").join("models");
   let models_dst = processed_dir.join("models");
   copy_dir_missing(&models_src, &models_dst).map_err(|err| format!("Failed to prepare desktop model cache: {err}"))?;
+  let shrinkage = "player_features_cs2cd_shrinkage.json";
+  fs::copy(repo_root.join("main/data/processed").join(shrinkage), processed_dir.join(shrinkage))
+    .map_err(|err| format!("Failed to prepare desktop shrinkage statistics: {err}"))?;
   fs::create_dir_all(data_dir.join("raw_uploads")).map_err(|err| format!("Failed to prepare desktop uploads dir: {err}"))?;
   fs::create_dir_all(data_dir.join("state")).map_err(|err| format!("Failed to prepare desktop state dir: {err}"))?;
   fs::create_dir_all(processed_dir.join("reports")).map_err(|err| format!("Failed to prepare desktop reports dir: {err}"))?;
@@ -377,11 +380,11 @@ fn spawn_local_api() -> Result<DesktopServiceStatus, String> {
     return Ok(desktop_status(None));
   }
   if child_running() {
-    return Ok(desktop_status(None));
+    return wait_for_local_api();
   }
 
   let repo_root = find_repo_root().ok_or_else(|| "NullCS repo root was not found on this machine.".to_string())?;
-  let desktop_data = prepare_desktop_data(&repo_root)?;
+  let desktop_data = prepare_desktop_data(&repo_root, app_data_dir())?;
   let sidecar = packaged_sidecar_exe(&repo_root);
   let python = preferred_python(&repo_root);
   let uvicorn = preferred_uvicorn(&repo_root);
@@ -477,7 +480,14 @@ fn spawn_local_api() -> Result<DesktopServiceStatus, String> {
     *guard = Some(child);
   }
 
-  for _ in 0..120 {
+  wait_for_local_api()
+}
+
+fn wait_for_local_api() -> Result<DesktopServiceStatus, String> {
+  // Cold extraction can take longer than the old 42 second limit.
+  // Check off the UI thread and return as soon as the engine is healthy.
+  let deadline = std::time::Instant::now() + Duration::from_secs(150);
+  while std::time::Instant::now() < deadline {
     if local_api_healthy() {
       return Ok(desktop_status(None));
     }
@@ -498,8 +508,9 @@ fn spawn_local_api() -> Result<DesktopServiceStatus, String> {
 }
 
 #[tauri::command]
-fn desktop_service_status() -> DesktopServiceStatus {
-  desktop_status(None)
+async fn desktop_service_status() -> Result<DesktopServiceStatus, String> {
+  tauri::async_runtime::spawn_blocking(|| desktop_status(None))
+    .await.map_err(|_| "Could not check engine status".to_string())
 }
 
 #[tauri::command]
@@ -511,11 +522,13 @@ async fn desktop_service_start() -> DesktopServiceStatus {
 }
 
 #[tauri::command]
-fn desktop_pick_demo_file() -> Option<String> {
-  FileDialog::new()
-    .add_filter("Counter-Strike Demo", &["dem"])
-    .pick_file()
-    .map(|path| path.display().to_string())
+async fn desktop_pick_demo_file() -> Result<Option<String>, String> {
+  tauri::async_runtime::spawn_blocking(|| {
+    FileDialog::new()
+      .add_filter("Counter-Strike Demo", &["dem"])
+      .pick_file()
+      .map(|path| path.display().to_string())
+  }).await.map_err(|_| "Could not open the demo picker".to_string())
 }
 
 #[tauri::command]
@@ -692,6 +705,20 @@ mod tests {
     fs::write(source.join("model"), b"new").unwrap(); fs::write(destination.join("model"), b"old").unwrap();
     copy_dir_missing(&source, &destination).unwrap();
     assert_eq!(fs::read(destination.join("model")).unwrap(), b"new");
+    fs::remove_dir_all(root).unwrap();
+  }
+  #[test]
+  fn desktop_cache_refreshes_shrinkage_from_bundle() {
+    let root = env::temp_dir().join(format!("nullcs-shrinkage-{}", Uuid::new_v4()));
+    let source = root.join("main/data/processed");
+    let cache = root.join("cache");
+    let name = "player_features_cs2cd_shrinkage.json";
+    fs::create_dir_all(source.join("models")).unwrap();
+    fs::create_dir_all(cache.join("processed")).unwrap();
+    fs::write(source.join(name), b"new").unwrap();
+    fs::write(cache.join("processed").join(name), b"old").unwrap();
+    prepare_desktop_data(&root, Some(cache.clone())).unwrap();
+    assert_eq!(fs::read(cache.join("processed").join(name)).unwrap(), b"new");
     fs::remove_dir_all(root).unwrap();
   }
   #[test]

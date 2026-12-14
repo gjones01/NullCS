@@ -32,7 +32,7 @@ context all move those numbers too. NullCS asks a narrower question:
 CS2 .dem file
   -> per-tick parse tables
   -> short windows around each engagement
-  -> window model (what aim, mouse and visibility did before the shot)
+  -> window model (aim, mouse and spotted-state changes before the shot)
   -> per-player match features (~450 numbers per player)
   -> ranking model
   -> ranked players plus the evidence rows behind each score
@@ -41,7 +41,7 @@ CS2 .dem file
 Two models, deliberately separate:
 
 1. **Window model (CNN).** Reads short tick sequences around a fight: aim error,
-   mouse movement, view/command gaps, visibility, movement, shot timing. It scores
+   mouse movement, view/command gaps, spotted flags, movement, shot timing. It scores
    windows, never players.
 2. **Ranking model (XGBoost).** Uses ~450 per-player numbers, including summaries
    of the window scores, to rank the players inside one demo.

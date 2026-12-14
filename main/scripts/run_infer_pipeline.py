@@ -45,6 +45,7 @@ from src.utils.scoring import (
     top_signal_titles,
 )
 from src.utils.model_registry import resolve_model_artifacts
+from src.utils.feature_contract import eligible_players, inference_eligibility, model_distance_threshold, LONG_RANGE_METRES
 from src.utils.project_paths import RAW_UPLOADS_ROOT
 from src.models.encounter_nn import (
     INLINE_DEMO_ID_PREFIXES,
@@ -136,7 +137,13 @@ def _ensure_demo_copy(src_dem: Path, demo_id: str, raw_uploads_root: Path) -> Pa
     return dst_dem
 
 
-def _build_player_features_for_demo(engagement_path: Path, demo_id: str, encounter_path: Path | None = None, *, shrinkage_references: dict | None = None) -> pd.DataFrame:
+def _build_player_features_for_demo(
+    engagement_path: Path,
+    demo_id: str,
+    encounter_path: Path | None = None,
+    *, shrinkage_references: dict[str, float] | None = None,
+    long_range_metres: float = LONG_RANGE_METRES,
+) -> pd.DataFrame:
     df = pd.read_parquet(engagement_path)
     if df.empty:
         raise RuntimeError(f"Engagement features are empty for demo: {demo_id}")
@@ -162,9 +169,17 @@ def _build_player_features_for_demo(engagement_path: Path, demo_id: str, encount
             if "attacker_name" not in encounter_df.columns:
                 encounter_df["attacker_name"] = ""
 
-    agg = agg_mod.aggregate_kill_and_encounter_frames(df, encounter_df, shrinkage_references=shrinkage_references)
+    agg = agg_mod.aggregate_kill_and_encounter_frames(
+        df, encounter_df, shrinkage_references=shrinkage_references, long_range_metres=long_range_metres
+    )
+    agg = eligible_players(agg)
+    audit = inference_eligibility(df, agg)
+    eligibility_path = engagement_path.with_name("eligibility.json")
+    eligibility_path.write_text(json.dumps(audit, indent=2), encoding="utf-8")
+    if audit["dropped_players"]:
+        print(f"[INFO] eligibility: {json.dumps(audit)}")
     if agg.empty:
-        raise RuntimeError(f"No eligible players (MIN_KILLS filter) for demo: {demo_id}")
+        raise RuntimeError(f"No eligible players (need 8 distinct attackers and 5 kills with timing per ranked player) for demo: {demo_id}")
     return agg
 
 
@@ -233,6 +248,7 @@ def _merge_encounter_nn_features_for_demo(
     processed_root: Path,
     train_mode: str,
     *, semantics: str = "legacy-v1",
+    indexes=None,
 ) -> pd.DataFrame:
     artifacts = encounter_model_artifacts(processed_root / "models", train_mode)
     if not artifacts["model"].exists() or not artifacts["manifest"].exists():
@@ -247,7 +263,7 @@ def _merge_encounter_nn_features_for_demo(
         model, preproc, feature_cols, device_name = load_trained_encounter_model(
             artifacts["model"], artifacts["preproc"], artifacts["features"]
         )
-        scored = score_encounter_frame(encounter_df, model, preproc, feature_cols, device=device_name)
+        scored = score_encounter_frame(encounter_df, model, preproc, feature_cols, device=device_name, indexes=indexes)
         player_scores = aggregate_encounter_scores(scored, semantics=semantics)
         if player_scores.empty:
             return player_df
@@ -279,16 +295,17 @@ def _selected_train_mode(models_dir: Path, model_artifact: str | None) -> tuple[
 
 def _build_demo_feature_frames_demoparser2(
     demo_file: Path, demo_id: str
-) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, object], dict]:
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, object], dict, tuple]:
     print("[NULLCS_STAGE] parsing", flush=True)
     match = load_demoparser2_demo(demo_file, demo_id=demo_id)
     print("[NULLCS_STAGE] feature_processing", flush=True)
-    kill_df, encounter_df = cs2cd_build_mod.build_match_outputs(match)
+    prepared = cs2cd_build_mod.prepare_match_indexes(match)
+    kill_df, encounter_df = cs2cd_build_mod.build_match_outputs(match, prepared=prepared)
     provenance = dict(getattr(match, "parser_provenance", None) or {})
     from src.utils.player_coverage import collect_coverage
     from src.features.aggregate_player_features import MIN_KILLS
     coverage = collect_coverage(match, kill_df, encounter_df, MIN_KILLS)
-    return kill_df, encounter_df, provenance, coverage
+    return kill_df, encounter_df, provenance, coverage, prepared[1]
 
 
 def _validate_demo_id(demo_id: str) -> None:
@@ -498,8 +515,8 @@ def _infer_scores(
                     "low_evidence_downweight_fired": low_evidence_fired,
                     "n_kills_with_rt_thresholding_applied": True,
                     "n_kills_with_rt_value": nkrt,
-                    "n_players_filter_applied": False,
-                    "n_players_filter_note": "n_players>=8 filter is used in offline training/eval, not single-demo inference",
+                    "n_players_filter_applied": True,
+                    "n_players_filter_note": "At least 8 distinct attackers before the timed-kill filter",
                     "n_players_value": n_players,
                 },
                 "evidence_counts": {
@@ -579,7 +596,7 @@ def main() -> int:
     if train_mode != "cs2cd":
         print(f"[WARN] model train_mode={train_mode}; demo will still be parsed with demoparser2-local for schema parity")
 
-    kill_df, encounter_df, parser_provenance, coverage = _build_demo_feature_frames_demoparser2(
+    kill_df, encounter_df, parser_provenance, coverage, indexes = _build_demo_feature_frames_demoparser2(
         demo_file, demo_id=demo_id
     )
     print(
@@ -603,11 +620,14 @@ def main() -> int:
     print(f"[OK] wrote {encounter_path}")
     print(f"[OK] wrote {provenance_path}")
 
+    threshold = model_distance_threshold(model_path)
+    references = (pipeline_contract['shrinkage_references'] if pipeline_contract else
+                  agg_mod.load_shrinkage_stats(agg_mod.shrinkage_stats_path(processed_root, train_mode)))
     player_df = _build_player_features_for_demo(eng_path, demo_id=demo_id, encounter_path=encounter_path,
-        shrinkage_references=pipeline_contract['shrinkage_references'] if pipeline_contract else None)
+        shrinkage_references=references, long_range_metres=threshold)
     print("[NULLCS_STAGE] inference", flush=True)
     player_df = _merge_encounter_nn_features_for_demo(player_df, encounter_df, processed_root, train_mode,
-        semantics=pipeline_contract['encounter_aggregation'] if pipeline_contract else 'legacy-v1')
+        indexes=indexes, semantics=pipeline_contract['encounter_aggregation'] if pipeline_contract else 'legacy-v1')
     if pipeline_contract and ('enn_score_mean' not in player_df or player_df['enn_score_mean'].isna().any()):
         raise RuntimeError('Corrected pipeline requires encounter predictions for every eligible player')
     per_demo_player_path = demo_dir / "player_features_infer.parquet"
@@ -634,6 +654,8 @@ def main() -> int:
         "experimental_model": bool(pipeline_contract and pipeline_contract.get('experimental', False)),
         "demo_id": demo_id,
         "demo_file": str(demo_file),
+        "eligibility": inference_eligibility(kill_df, player_df),
+        "model_long_range_threshold_metres": threshold,
         "zip_path": "",
         "parser_mode": parser_mode,
         "demoparser2_version": parser_provenance.get("demoparser2_version") or _package_version("demoparser2"),

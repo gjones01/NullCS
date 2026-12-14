@@ -30,3 +30,31 @@ def test_watchdog_exits_when_parent_pipe_closes(tmp_path):
             child.kill()
         child.wait()
         child.stdout.close()
+
+
+def test_desktop_analysis_spawns_bounded_worker(tmp_path, monkeypatch):
+    from main.ui.api import main as api
+
+    class Started(Exception):
+        pass
+
+    def launch(args, **kwargs):
+        assert args[:2] == ["nullcs-backend.exe", "run-infer"]
+        assert kwargs["creationflags"] & 0x4000
+        assert kwargs["env"]["OMP_NUM_THREADS"] == "4"
+        assert kwargs["env"]["RAYON_NUM_THREADS"] == "2"
+        assert kwargs["env"]["OPENBLAS_NUM_THREADS"] == "1"
+        raise Started
+
+    import pytest
+    monkeypatch.setattr(api, "REPORTS_DIR", tmp_path)
+    monkeypatch.setattr(api, "PIPELINE_EXE", "nullcs-backend.exe")
+    monkeypatch.setattr(api, "_set_job", lambda *args, **kwargs: None)
+    monkeypatch.setattr(api.os, "cpu_count", lambda: 16)
+    monkeypatch.setattr(api.subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x4000, raising=False)
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
+    monkeypatch.setenv("RAYON_NUM_THREADS", "2")
+    monkeypatch.setattr(api.subprocess, "Popen", launch)
+    with pytest.raises(Started):
+        api._run_pipeline_job("TEST_worker", tmp_path / "input.dem")

@@ -18,6 +18,7 @@ if str(MAIN_ROOT) not in sys.path:
 
 from src.utils.project_paths import DEMOS_ROOT, PARSED_ZIPS_ROOT
 from src.utils.visibility_awpy import Point3, is_visible, map_name_from_zip
+from src.utils.feature_contract import LONG_RANGE_METRES
 
 # ---------------- CONFIG ----------------
 ZIPS_DIR = PARSED_ZIPS_ROOT
@@ -27,7 +28,6 @@ W_PRE = 128
 REQ_CONSEC = 2
 EYE_Z = 64
 CHEST_Z = 56
-LONG_RANGE_DIST = 1500.0
 MAX_LOS_DISTANCE = 3000.0
 
 ENCOUNTER_BREAK_TICKS = 8
@@ -827,7 +827,7 @@ def build_kill_features_for_zip(
         is_long_range_fast_rt_4 = (
             rt is not None
             and k.get("distance") is not None
-            and float(k.get("distance")) >= LONG_RANGE_DIST
+            and float(k.get("distance")) >= LONG_RANGE_METRES
             and int(rt) <= 4
         )
 

@@ -4,6 +4,7 @@ import asyncio
 import datetime as dt
 import json
 import logging
+import os
 import re
 import subprocess
 import threading
@@ -363,6 +364,15 @@ def _run_pipeline_job(demo_id: str, dem_path: Path) -> None:
     if MODEL_ARTIFACT:
         cmd.extend(["--model-artifact", MODEL_ARTIFACT])
     _set_job(demo_id, state="running", log_key="pipeline", error="", log_path=str(log_path))
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    child_env = os.environ.copy()
+    if PIPELINE_EXE:
+        # Keep the UI and local HTTP server responsive during CPU-heavy parsing.
+        flags |= getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
+        threads = str(max(1, min(4, (os.cpu_count() or 2) // 2)))
+        for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "POLARS_MAX_THREADS", "RAYON_NUM_THREADS"):
+            child_env.setdefault(name, threads)
+        child_env.setdefault("OPENBLAS_NUM_THREADS", "1")
     with log_path.open("a", encoding="utf-8", errors="replace") as lf:
         lf.write(f"[{_now()}] START {' '.join(cmd)}\n")
         lf.flush()
@@ -373,7 +383,7 @@ def _run_pipeline_job(demo_id: str, dem_path: Path) -> None:
             stderr=subprocess.STDOUT,
             text=True,
             stdin=subprocess.PIPE,
-            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform.startswith("win") else 0,
+            creationflags=flags, env=child_env,
         )
         _set_job(demo_id, pid=proc.pid)
         try:
@@ -404,6 +414,8 @@ def _run_pipeline_job(demo_id: str, dem_path: Path) -> None:
             "scoring model depends on is missing, so analysis refused to guess a result. Update the "
             "parser/backend build, then retry."
         )
+    elif "No eligible players" in logs_tail:
+        message = "Analysis requires at least 8 distinct attackers and 5 kills with timing per ranked player."
     elif "Unsupported --demo_id" in logs_tail:
         # run_infer_pipeline validates the id before parsing; a rejection here is an app-side id bug,
         # not a problem with the demo the user uploaded.
