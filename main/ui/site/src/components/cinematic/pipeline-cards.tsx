@@ -28,7 +28,7 @@ const panels = [
   },
   {
     title: "RANKED FOR REVIEW",
-    note: "A real desktop report from a ten-player test replay",
+    note: "Desktop report / ten-player test replay",
   },
 ];
 
@@ -154,8 +154,8 @@ export function PipelineCards({
               )}
               {i === 5 && (
                 <img
-                  src="/assets/observatory/desktop-report.webp"
-                  alt="Real NullCS desktop results showing ten players ranked for analyst review"
+                  src="/assets/observatory/desktop-results.png"
+                  alt="NullCS report showing ten players ranked for review on de_inferno"
                   loading="lazy"
                 />
               )}

@@ -544,6 +544,9 @@ async fn desktop_save_report(report: String) -> Result<bool, String> {
 
 fn allowed_external_url(url: &str) -> bool {
   let trimmed = url.trim();
+  if trimmed == "https://www.nullcs.app/about" {
+    return true;
+  }
   let steam_prefix = "https://steamcommunity.com/profiles/";
   let csstats_prefix = "https://csstats.gg/player/";
   let suffix = if let Some(value) = trimmed.strip_prefix(steam_prefix) {
@@ -560,7 +563,7 @@ fn allowed_external_url(url: &str) -> bool {
 fn desktop_open_external_url(url: String) -> Result<bool, String> {
   let trimmed = url.trim().to_string();
   if !allowed_external_url(&trimmed) {
-    return Err("Only Steam and CSStats player profile URLs are allowed.".to_string());
+    return Err("Only the NullCS methodology and approved player profiles can be opened.".to_string());
   }
 
   #[cfg(target_os = "windows")]
@@ -723,6 +726,9 @@ mod tests {
   }
   #[test]
   fn external_links_reject_untrusted_urls() {
+    assert!(allowed_external_url("https://www.nullcs.app/about"));
+    assert!(!allowed_external_url("https://www.nullcs.app/about?next=other"));
+    assert!(!allowed_external_url("https://www.nullcs.app.evil.test/about"));
     assert!(allowed_external_url("https://steamcommunity.com/profiles/76561198000000000"));
     assert!(!allowed_external_url("https://steamcommunity.com.evil.test/profiles/76561198000000000"));
     assert!(!allowed_external_url("file:///C:/Windows/system32/cmd.exe"));

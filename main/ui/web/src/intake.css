@@ -1,0 +1,87 @@
+/* The site portrait and oversized type share one static layer under the interaction. */
+.intake,.atmosphere,.drop-over,.analysis { position:absolute; inset:0; overflow:hidden }
+.intake { display:flex; align-items:center; padding-left:8.5vw; isolation:isolate }
+.atmosphere { user-select:none; pointer-events:none; z-index:-1; background:radial-gradient(ellipse 50% 70% at 75% 45%,#1d1f1e, transparent) }
+.imprint {
+  position:absolute; left:-1.3vw; top:44%; translate:0 -50%;
+  color:#e3e6e60a; font:700 30.5vw/1 var(--display); letter-spacing:-.085em;
+  animation:develop 1s var(--ease);
+}
+.portrait { position:absolute; width:65vw; height:min(101%,64vw); left:40%; top:50%; translate:0 -50%; transition:transform 550ms var(--ease) }
+.portrait>div {
+  width:100%; height:100%; background:url('./assets/ct-portrait.webp') no-repeat 64% 48% / auto 100%;
+  filter:grayscale(1) brightness(.78) contrast(1.23);
+  mask-image:radial-gradient(ellipse 45% 49% at 54% 49%,#000 24%, transparent 100%);
+  animation:develop .86s var(--ease);
+  transition:transform .55s var(--ease),opacity .5s;
+}
+.fiducial {
+  position:absolute; width:min(32vw,51vh); aspect-ratio:1; top:50%; left:72%;
+  translate:-50% -50%; opacity:.52; transition:transform .6s var(--ease);
+}
+.fiducial i { position:absolute; width:13px; height:13px }
+.fiducial i::before,.fiducial i::after { content:''; position:absolute; top:6px; width:100%; height:1px; background:var(--quiet) }
+.fiducial i::after { transform:rotate(90deg) }
+.fiducial i:nth-child(even),.target>i:nth-child(even) { right:0 }
+.fiducial i:nth-child(n+3),.target>i:nth-child(n+3) { bottom:0 }
+.target {
+  position:relative; display:grid; place-items:center; text-align:center;
+  width:clamp(370px,40vw,790px); height:clamp(312px,min(43vh,30vw),570px);
+  background:#0a0b0bc4; box-shadow:inset 0 0 0 1px #ffffff24;
+  transition:background .25s,box-shadow .28s; animation:enter .44s var(--ease);
+}
+.target>i {
+  position:absolute; width:18px; height:18px; border:solid var(--quiet); border-width:2px 0 0 2px;
+  transition:width .28s var(--ease),height .28s var(--ease),border-color .2s;
+}
+.target>i:nth-child(-n+2) { top:0 }
+.target>i:nth-child(odd) { left:0 }
+.target>i:nth-child(2) { rotate:90deg }
+.target>i:nth-child(3) { rotate:-90deg }
+.target>i:nth-child(4) { rotate:180deg }
+.target-label,.target-size { position:absolute; top:1.4rem; left:1.6rem; color:var(--sub); font: .8rem/1 var(--mono); letter-spacing:.06em }
+.target-size { left:auto; right:1.6rem; letter-spacing:0 }
+.target:hover>i { border-color:var(--paper); width:25px; height:25px }
+.chosen,.drop-content { display:flex; flex-direction:column; align-items:center; width:100%; min-width:0; padding:0 7%; gap:clamp(17px,2.5vh,36px) }
+.inbox,.chosen>.icon { width:clamp(44px,min(4.8vw,7.5vh),84px); height:auto }
+.chosen>.icon { stroke-width:.9; width:clamp(35px,3.6vw,65px) }
+.inbox path { transition:transform .28s var(--ease) }
+.target:hover .inbox path+path { transform:translateY(3px) }
+.target h1 { font-size:clamp(1.96rem,3vw,3.4rem); font-weight:500; letter-spacing:-.052em; line-height:1.24; margin:0 0 .24em }
+.target button.primary { min-height:3.1em; padding-inline:1.6em; font-size:1rem }
+.target .actions { gap:.4rem }
+.target .actions button.square { border-color:var(--edge); min-height:3.1em; width:3.1em; font-size:1rem }
+.filename { display:flex; min-width:0; max-width:100%; white-space:nowrap }
+.filename>bdi,.location { display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; min-width:0 }
+.chosen h1 { max-width:100%; font-size:clamp(1.45rem,2.2vw,2.3rem); margin-bottom:0; animation:enter .34s var(--ease) }
+.location { margin:-.7rem 0 .45rem; font: .85rem/1.4 var(--mono); color:var(--quiet); max-width:100%; direction:rtl; text-align:center }
+.receiving .target,.drop-over { background:#141515; box-shadow:inset 0 0 0 1px var(--paper) }
+.receiving .target>i { width:45px; height:45px; border-color:white }
+.receiving .inbox path+path { animation:insert .85s ease-in-out infinite alternate }
+.receiving .portrait>div { transform:scale(1.025); opacity:.58 }
+.receiving .fiducial { transform:scale(.85) }
+.drop-over { inset:1.2rem; display:grid; place-items:center; font:500 2.5rem var(--display); background:#0a0b0bea; animation:enter .2s var(--ease) }
+
+.analysis { display:flex; flex-direction:column; align-items:center; justify-content:center; background:radial-gradient(ellipse 45% 62% at 50% 35%,#161817,transparent) }
+.scope { position:relative; width:clamp(136px,min(26vh,20vw),360px); aspect-ratio:1; color:var(--edge); margin-bottom:3vh }
+.scope svg { width:100% }
+.scope svg+svg { position:absolute; width:32%; left:34%; top:34%; color:var(--paper); stroke-width:.55 }
+.sweep { transform-origin:center; animation:rotate 4s linear infinite; color:var(--paper) }
+.analysis h1 { font-size:clamp(2.2rem,3.65vw,4.4rem); letter-spacing:-.055em }
+.timing { display:flex; justify-content:center; gap:1.25em; margin-top:1rem; color:var(--quiet); max-width:72%; font: .92rem var(--mono) }
+.timing time { border-left:1px solid var(--edge); padding-left:1.25em; color:var(--paper) }
+.analysis ol { margin-top:10vh; list-style:none; padding:0; width:min(90%,78rem); display:flex; gap:.6em }
+.analysis li { position:relative; flex:1; padding-top:1.4rem; text-align:center; font-size:clamp(.86rem,1.16vw,1.1rem); color:var(--sub); overflow:hidden }
+.analysis li::before,.analysis li.active::after { content:''; position:absolute; top:0; left:0; height:2px; width:100%; background:var(--line); transform-origin:left }
+.analysis li.complete::before { background:var(--quiet); animation:draw .28s var(--ease) }
+.analysis li.active { color:var(--paper) }
+.analysis li.active::after { background:var(--paper); animation:progress 1.65s ease-in-out infinite }
+@keyframes develop { from { opacity:0; transform:scale(1.035) } }
+@keyframes insert { from { transform:translateY(-3px) } to { transform:translateY(5px) } }
+@keyframes rotate { to { transform:rotate(360deg) } }
+@keyframes progress { from { transform:translateX(-35%) scaleX(.35) } to { transform:translateX(100%) scaleX(.35) } }
+@media (max-width:1000px) { .intake { padding-left:6vw } }
+@media (max-height:710px) {
+  .target { height:300px }
+  .target-label,.target-size { top:1.1rem }
+}

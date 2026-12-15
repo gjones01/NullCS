@@ -1,5 +1,19 @@
 # NullCS desktop beta
 
+## 0.1.0-beta.4 - December 14, 2026
+
+The Windows interface now opens directly to demo selection. Follow the local
+engine's real stages, then expand any player for evidence and model details.
+Settings remember sound and motion preferences. The simple text report omits
+SteamIDs. The detailed report includes identifiers and the full result record.
+See [desktop usage and checks](main/ui/web/DESKTOP.md).
+
+This unsigned community beta reuses the verified beta.3 analysis worker,
+demoparser2 0.42.2, model artifacts, feature contract and calibration.
+The existing scikit-learn version warning and other beta.3 limitations still
+apply. Updates remain manual. The site methodology link opens in the default
+browser only when selected.
+
 ## 0.1.0-beta.3 - December 14, 2026
 
 Beta.3 ships demoparser2 0.42.2 for Windows x64. Its CPython 3.13 wheel was

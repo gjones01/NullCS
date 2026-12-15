@@ -387,10 +387,10 @@ export function CinematicExperience({ channels }: { channels: Channel[] }) {
               <span>WINDOWS x64</span>
             </div>
             <Image
-              src="/assets/observatory/desktop-report.webp"
-              alt="Actual NullCS desktop report showing ranked players with separate review scores, model scores, and calibrated estimates"
-              width={1700}
-              height={1125}
+              src="/assets/observatory/desktop-intake.png"
+              alt="NullCS desktop with the local engine ready to accept a CS2 demo by drag and drop or file selection"
+              width={1500}
+              height={1000}
               sizes="(max-width: 760px) 100vw, 85vw"
             />
           </div>
@@ -400,7 +400,7 @@ export function CinematicExperience({ channels }: { channels: Channel[] }) {
           <p>
             ACTUAL APPLICATION CAPTURE
             <br />
-            <span>Local validation demo / de_inferno</span>
+            <span>Demo selection / Windows</span>
           </p>
           <p>
             LOCAL PROCESSING

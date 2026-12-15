@@ -6,6 +6,8 @@ import publishedRelease from "@/lib/published-desktop-release.json";
 
 export const metadata: Metadata = { title: "Download NullCS" };
 
+const reportCapture = "/assets/observatory/desktop-results.png";
+
 export default function AnalyzePage() {
   const download = desktopReleaseUrl(process.env.NULLCS_DESKTOP_DOWNLOAD_URL ?? publishedRelease.downloadUrl);
   return (
@@ -57,17 +59,25 @@ export default function AnalyzePage() {
           </p>
         </div>
         <div className="download-art">
-          <Image
-            src="/assets/observatory/desktop-report.webp"
-            alt="Real NullCS desktop report with ranked player results"
-            width={1700}
-            height={1125}
-            priority
-            sizes="(max-width: 1000px) 90vw, 45vw"
-          />
-          <p className="data-caption">
-            Actual application capture / local validation demo
-          </p>
+          <a
+            className="report-preview"
+            href={reportCapture}
+            target="_blank"
+            rel="noreferrer"
+          >
+            <Image
+              src={reportCapture}
+              alt="NullCS on de_inferno showing all ten players ranked by review score, with evidence confidence and signal bands"
+              width={1500}
+              height={1000}
+              loading="eager"
+              sizes="(max-width: 1000px) 90vw, (max-width: 1510px) 41vw, 620px"
+            />
+            <span className="data-caption">
+              <span>Desktop report / de_inferno · 10 players scored</span>
+              <span>Full size <ArrowUpRight size={14} aria-hidden="true" /></span>
+            </span>
+          </a>
         </div>
       </div>
       <dl className="spec-list">

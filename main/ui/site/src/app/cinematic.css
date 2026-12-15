@@ -702,9 +702,6 @@ em {
   display: block;
   width: 100%;
   height: auto;
-  max-height: 630px;
-  object-fit: cover;
-  object-position: top;
 }
 .window-trim {
   height: 40px;
@@ -956,9 +953,31 @@ em {
 .download-art {
   position: relative;
   padding: 40px 0;
+}
+.report-preview {
+  display: block;
   perspective: 1000px;
+  cursor: zoom-in;
+}
+.report-preview .data-caption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 24px 0 0;
+  border: 0;
+}
+.report-preview .data-caption > :last-child {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #dce4d6;
 }
 .download-art img {
+  display: block;
+  width: 100%;
+  height: auto;
   border: 1px solid #76856d;
   transform: rotateY(-12deg) rotateX(4deg);
   box-shadow: 30px 40px 80px #0009;
@@ -1305,9 +1324,6 @@ em {
       0 0 0 2px #262d25,
       0 0 0 3px #5b6556,
       0 20px 40px #000b;
-  }
-  .desktop-frame img {
-    max-height: none;
   }
   .window-trim {
     height: 25px;
