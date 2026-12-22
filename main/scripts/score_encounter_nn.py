@@ -24,6 +24,7 @@ src_module = importlib.util.module_from_spec(src_spec)
 sys.modules["src"] = src_module
 src_spec.loader.exec_module(src_module)
 
+from src.utils.feature_contract import encounter_version
 from src.models.encounter_nn import (
     aggregate_encounter_scores,
     encounter_infer_player_feature_path,
@@ -49,6 +50,7 @@ def main() -> int:
     artifacts = encounter_model_artifacts(MODELS_ROOT, train_mode)
     if not artifacts["model"].exists():
         raise FileNotFoundError(f"Encounter NN model not found: {artifacts['model']}")
+    training = json.loads(artifacts["manifest"].read_text(encoding="utf8"))
     model, preproc, feature_cols, device_name = load_trained_encounter_model(
         artifacts["model"], artifacts["preproc"], artifacts["features"], device=args.device
     )
@@ -66,6 +68,8 @@ def main() -> int:
         df = pd.read_parquet(enc_path)
         if df.empty:
             continue
+        if encounter_version(df) != training.get("encounter_version", 1):
+            raise ValueError(f"{demo_dir.name}: encounter windows do not match the trained NN version")
         scored = score_encounter_frame(df, model, preproc, feature_cols, device=device_name)
         scored_path = demo_dir / "encounter_nn_scores.parquet"
         scored.to_parquet(scored_path, index=False)

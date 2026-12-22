@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
+import json
 import math
 import os
 from pathlib import Path
 import sys
 import traceback
+from typing import Iterator, NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -16,7 +18,9 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.adapters import cs2cd_adapter
+from src.utils.feature_contract import ENCOUNTER_VERSION, encounter_version
 from src.utils.project_paths import DEMOS_ROOT
+from src.utils.sides import normalize_side
 
 
 OUT_ROOT = DEMOS_ROOT
@@ -100,7 +104,7 @@ def parse_args() -> argparse.Namespace:
     return ap.parse_args()
 
 
-def empty_encounters_df() -> pd.DataFrame:
+def empty_encounters_df(*, legacy_encounters: bool = False) -> pd.DataFrame:
     cols = [
         "demo_id",
         "map_name",
@@ -194,7 +198,10 @@ def empty_encounters_df() -> pd.DataFrame:
         "no_scope_damage_count",
         "in_air_damage_count",
     ]
-    return pd.DataFrame(columns=cols)
+    frame = pd.DataFrame(columns=cols)
+    if not legacy_encounters:
+        frame["encounter_version"] = pd.Series(dtype="int64")
+    return frame
 
 
 def prepare_ticks(match: cs2cd_adapter.CS2CDMatch) -> pd.DataFrame:
@@ -448,9 +455,14 @@ def _angular_stats(values: list[float]) -> dict[str, float]:
     }
 
 
-def compute_pair_motion(enc: pd.DataFrame) -> dict[str, float]:
+def compute_pair_motion(enc: pd.DataFrame, first_shot: float = np.nan) -> dict[str, float]:
+    """Use the same angular velocity and jerk series for overall and snap metrics."""
     if enc.empty or len(enc) < 2:
         return {
+            "snap_velocity_early_max": np.nan,
+            "snap_velocity_to_shot_max": np.nan,
+            "snap_jerk_early_max": np.nan,
+            "snap_jerk_to_shot_max": np.nan,
             "angular_velocity_mean": np.nan,
             "angular_velocity_p90": np.nan,
             "angular_velocity_max": np.nan,
@@ -490,33 +502,39 @@ def compute_pair_motion(enc: pd.DataFrame) -> dict[str, float]:
     relative_speed = []
     prev_v = None
     prev_los_v = None
-    prev = enc.iloc[0]
-    for _, row in enc.iloc[1:].iterrows():
-        dt = max(1, int(row["tick"]) - int(prev["tick"]))
-        av = math.hypot(wrap_deg(float(row["a_yaw"]) - float(prev["a_yaw"])), wrap_deg(float(row["a_pitch"]) - float(prev["a_pitch"]))) / dt
+    ticks = enc.itertuples(index=False)
+    prev = next(ticks)
+    for row in ticks:
+        dt = max(1, int(row.tick) - int(prev.tick))
+        av = math.hypot(wrap_deg(float(row.a_yaw) - float(prev.a_yaw)), wrap_deg(float(row.a_pitch) - float(prev.a_pitch))) / dt
         velocities.append(av)
         if prev_v is not None:
             jerks.append(abs(av - prev_v) / dt)
         prev_v = av
 
-        lv = math.hypot(wrap_deg(float(row["target_yaw"]) - float(prev["target_yaw"])), wrap_deg(float(row["target_pitch"]) - float(prev["target_pitch"]))) / dt
+        lv = math.hypot(wrap_deg(float(row.target_yaw) - float(prev.target_yaw)), wrap_deg(float(row.target_pitch) - float(prev.target_pitch))) / dt
         los_velocities.append(lv)
         if prev_los_v is not None:
             los_jerks.append(abs(lv - prev_los_v) / dt)
         prev_los_v = lv
 
-        closing.append((float(prev["distance"]) - float(row["distance"])) / dt)
-        attacker_speed.append(math.sqrt(sum(float(row[c] or 0.0) ** 2 for c in ["a_vx", "a_vy", "a_vz"] if c in row.index)))
-        victim_speed.append(math.sqrt(sum(float(row[c] or 0.0) ** 2 for c in ["v_vx", "v_vy", "v_vz"] if c in row.index)))
-        rvx = float(row.get("v_vx", 0.0) or 0.0) - float(row.get("a_vx", 0.0) or 0.0)
-        rvy = float(row.get("v_vy", 0.0) or 0.0) - float(row.get("a_vy", 0.0) or 0.0)
-        rvz = float(row.get("v_vz", 0.0) or 0.0) - float(row.get("a_vz", 0.0) or 0.0)
+        closing.append((float(prev.distance) - float(row.distance)) / dt)
+        attacker_speed.append(math.sqrt(sum(float(getattr(row, c, 0.0) or 0.0) ** 2 for c in ["a_vx", "a_vy", "a_vz"])))
+        victim_speed.append(math.sqrt(sum(float(getattr(row, c, 0.0) or 0.0) ** 2 for c in ["v_vx", "v_vy", "v_vz"])))
+        rvx = float(getattr(row, "v_vx", 0.0) or 0.0) - float(getattr(row, "a_vx", 0.0) or 0.0)
+        rvy = float(getattr(row, "v_vy", 0.0) or 0.0) - float(getattr(row, "a_vy", 0.0) or 0.0)
+        rvz = float(getattr(row, "v_vz", 0.0) or 0.0) - float(getattr(row, "a_vz", 0.0) or 0.0)
         relative_speed.append(math.sqrt(rvx * rvx + rvy * rvy + rvz * rvz))
         prev = row
 
+    shot_n = int((enc["tick"] <= first_shot).sum()) if pd.notna(first_shot) else len(enc)
     ang = _angular_stats(velocities)
     los = _angular_stats(los_velocities)
     return {
+        "snap_velocity_early_max": max(velocities[:12], default=np.nan),
+        "snap_velocity_to_shot_max": max(velocities[:max(0, shot_n - 1)], default=np.nan),
+        "snap_jerk_early_max": max(jerks[:12], default=np.nan),
+        "snap_jerk_to_shot_max": max(jerks[:max(0, shot_n - 2)], default=np.nan),
         "angular_velocity_mean": ang["mean"],
         "angular_velocity_p90": ang["p90"],
         "angular_velocity_max": ang["max"],
@@ -607,6 +625,45 @@ def build_kill_rows(
     return pd.DataFrame(rows)
 
 
+class _Window(NamedTuple):
+    first: int
+    last: int
+    start: int
+    end: int
+
+
+def _burst_windows(ticks: list[int]) -> Iterator[_Window]:
+    """Partition sorted, unique anchors for one directed pair and round.
+
+    Merge overlapping pre/post windows up to the encounter timeout. Trim
+    context before dropping any hit, and start the next window strictly
+    after the previous one. A long chain of hits cannot bridge a whole round.
+    """
+    lower = 0
+    i = 0
+    while i < len(ticks):
+        first = last = ticks[i]
+        i += 1
+        while (i < len(ticks) and ticks[i] - W_PRE <= last + KILL_WITHIN_TICKS
+               and ticks[i] - first <= ENCOUNTER_TIMEOUT_TICKS):
+            last = ticks[i]
+            i += 1
+        end = min(last + KILL_WITHIN_TICKS, first + ENCOUNTER_TIMEOUT_TICKS)
+        start = max(lower, first - W_PRE, end - ENCOUNTER_TIMEOUT_TICKS)
+        yield _Window(first, last, start, end)
+        lower = end + 1
+
+
+def _damage_total(damage_rows: pd.DataFrame) -> float:
+    """Record the sum of reported HP (including overkill), never a partial sum."""
+    if damage_rows.empty:
+        return 0.0
+    if "dmg_health" not in damage_rows:
+        return np.nan
+    hp = pd.to_numeric(damage_rows["dmg_health"], errors="coerce")
+    return float(hp.sum()) if hp.notna().all() and np.isfinite(hp).all() and hp.ge(0).all() else np.nan
+
+
 def build_encounter_rows(
     match: cs2cd_adapter.CS2CDMatch,
     tick_index: dict[tuple[int, str], pd.DataFrame],
@@ -614,45 +671,37 @@ def build_encounter_rows(
     damage_index: dict[tuple[str, str, int], pd.DataFrame],
     kill_index: dict[tuple[str, str, int], pd.DataFrame],
     names: dict[str, str] | None = None,
+    *,
+    legacy_encounters: bool = False,
 ) -> pd.DataFrame:
     damages = match.damages.copy()
     kills = match.kills.copy()
     if damages.empty and kills.empty:
-        return empty_encounters_df()
+        return empty_encounters_df(legacy_encounters=legacy_encounters)
 
     anchor_rows = []
-    if not damages.empty:
-        for row in damages.itertuples(index=False):
-            anchor_rows.append(
-                {
-                    "kind": "damage",
-                    "tick": int(row.tick),
-                    "round_num": int(row.round_num),
-                    "attacker_steamid": str(row.attacker_steamid).strip(),
-                    "victim_steamid": str(row.victim_steamid).strip(),
-                }
-            )
-    if not kills.empty:
-        for row in kills.itertuples(index=False):
-            anchor_rows.append(
-                {
-                    "kind": "kill",
-                    "tick": int(row.kill_tick),
-                    "round_num": int(row.round_num),
-                    "attacker_steamid": str(row.attacker_steamid).strip(),
-                    "victim_steamid": str(row.victim_steamid).strip(),
-                }
-            )
-    anchor_df = pd.DataFrame(anchor_rows).drop_duplicates(subset=["round_num", "attacker_steamid", "victim_steamid", "tick"]).sort_values(["round_num", "tick"])
+    for table, column in ((damages, "tick"), (kills, "kill_tick")):
+        for row in table.itertuples(index=False):
+            anchor_rows.append((int(row.round_num), str(row.attacker_steamid).strip(),
+                                str(row.victim_steamid).strip(), int(getattr(row, column))))
+    keys = ["round_num", "attacker_steamid", "victim_steamid"]
+    anchors = pd.DataFrame(anchor_rows, columns=[*keys, "tick"]).drop_duplicates().sort_values(["round_num", "tick"])
+    if legacy_encounters:
+        windows = (
+            (rn, a, v, _Window(t, t, max(0, t - W_PRE), t + KILL_WITHIN_TICKS))
+            for rn, a, v, t in anchors.itertuples(index=False, name=None)
+        )
+    else:
+        windows = (
+            (rn, a, v, window)
+            for (rn, a, v), group in anchors.groupby(keys, sort=False)
+            for window in _burst_windows(group["tick"].tolist())
+        )
+
     out = []
     names = names or {}
-
-    for anchor in anchor_df.itertuples(index=False):
-        round_num = int(anchor.round_num)
-        attacker = str(anchor.attacker_steamid)
-        victim = str(anchor.victim_steamid)
-        tick = int(anchor.tick)
-        tv = build_pair_tick_table(tick_index, attacker, victim, round_num, max(0, tick - W_PRE), tick + KILL_WITHIN_TICKS)
+    for round_num, attacker, victim, window in windows:
+        tv = build_pair_tick_table(tick_index, attacker, victim, round_num, window.start, window.end)
         if tv.empty:
             continue
         tv = enrich_pair_ticks(tv)
@@ -661,6 +710,11 @@ def build_encounter_rows(
             continue
         start_tick = int(cand["tick"].min())
         end_tick = min(int(cand["tick"].max()), start_tick + ENCOUNTER_TIMEOUT_TICKS)
+        if not legacy_encounters:
+            # A lethal hit may have already set v_alive=False at the anchor.
+            # Retain the event in the bounds while sampling only candidate ticks.
+            start_tick = min(start_tick, window.first)
+            end_tick = max(end_tick, window.last)
         enc = tv[(tv["tick"] >= start_tick) & (tv["tick"] <= end_tick) & (tv["candidate"])].copy()
         if enc.empty:
             continue
@@ -676,7 +730,8 @@ def build_encounter_rows(
             damage_rows = damage_rows[(damage_rows["tick"] >= start_tick) & (damage_rows["tick"] <= end_tick)].copy()
         kill_rows = kill_index.get((attacker, victim, round_num), pd.DataFrame(columns=["kill_tick", "weapon"]))
         if not kill_rows.empty:
-            kill_rows = kill_rows[(kill_rows["kill_tick"] >= start_tick) & (kill_rows["kill_tick"] <= end_tick + KILL_WITHIN_TICKS)].copy()
+            kill_limit = end_tick + KILL_WITHIN_TICKS if legacy_encounters else end_tick
+            kill_rows = kill_rows[(kill_rows["kill_tick"] >= start_tick) & (kill_rows["kill_tick"] <= kill_limit)].copy()
 
         first_shot = float(shot_rows["shot_tick"].min()) if not shot_rows.empty else np.nan
         first_damage = float(damage_rows["tick"].min()) if not damage_rows.empty else np.nan
@@ -686,19 +741,6 @@ def build_encounter_rows(
         shot_gaps = [shot_ticks[i] - shot_ticks[i - 1] for i in range(1, len(shot_ticks))]
         aim_errors = enc["aim_error_deg"].astype(float).tolist()
         enc_ticks = enc["tick"].astype(float).tolist()
-
-        angular_velocity_inst: list[float] = []
-        angular_jerk_inst: list[float] = []
-        prev_v = None
-        prev_row = enc.iloc[0]
-        for _, row in enc.iloc[1:].iterrows():
-            dt = max(1, int(row["tick"]) - int(prev_row["tick"]))
-            av = math.hypot(wrap_deg(float(row["a_yaw"]) - float(prev_row["a_yaw"])), wrap_deg(float(row["a_pitch"]) - float(prev_row["a_pitch"]))) / dt
-            angular_velocity_inst.append(float(av))
-            if prev_v is not None:
-                angular_jerk_inst.append(float(abs(av - prev_v) / dt))
-            prev_v = av
-            prev_row = row
 
         first_err = float(aim_errors[0]) if aim_errors else np.nan
         min_err = float(min(aim_errors)) if aim_errors else np.nan
@@ -723,10 +765,6 @@ def build_encounter_rows(
             if pd.notna(first_shot)
             else []
         )
-        early_vel = angular_velocity_inst[: min(len(angular_velocity_inst), 12)]
-        to_shot_vel = angular_velocity_inst[: max(0, len(enc[enc["tick"] <= first_shot]) - 1)] if pd.notna(first_shot) else angular_velocity_inst
-        early_jerk = angular_jerk_inst[: min(len(angular_jerk_inst), 12)]
-        to_shot_jerk = angular_jerk_inst[: max(0, len(enc[enc["tick"] <= first_shot]) - 2)] if pd.notna(first_shot) else angular_jerk_inst
         mouse_abs = pd.to_numeric(enc.get("mouse_delta_abs"), errors="coerce").dropna().astype(float).tolist()
         mouse_dx = pd.to_numeric(enc.get("a_mdx"), errors="coerce").dropna().astype(float).tolist() if "a_mdx" in enc.columns else []
         mouse_dy = pd.to_numeric(enc.get("a_mdy"), errors="coerce").dropna().astype(float).tolist() if "a_mdy" in enc.columns else []
@@ -757,7 +795,7 @@ def build_encounter_rows(
                     damage_dir_delta.append(float(math.degrees(math.acos(dot))))
                 prev = vec
 
-        motion = compute_pair_motion(enc)
+        motion = compute_pair_motion(enc, first_shot)
         out.append(
             {
                 "demo_id": match.demo_id,
@@ -768,8 +806,8 @@ def build_encounter_rows(
                 "attacker_name": names.get(attacker, attacker),
                 "victim_steamid": victim,
                 "victim_name": names.get(victim, victim),
-                "attacker_side": str(enc.get("a_team_name", pd.Series([""])).iloc[0]).lower(),
-                "victim_side": str(enc.get("v_team_name", pd.Series([""])).iloc[0]).lower(),
+                "attacker_side": (str(enc.get("a_team_name", pd.Series([""])).iloc[0]).lower() if legacy_encounters else normalize_side(enc.get("a_team_name", pd.Series([""])).iloc[0])),
+                "victim_side": (str(enc.get("v_team_name", pd.Series([""])).iloc[0]).lower() if legacy_encounters else normalize_side(enc.get("v_team_name", pd.Series([""])).iloc[0])),
                 "start_tick": start_tick,
                 "end_tick": end_tick,
                 "exposure_duration": int(end_tick - start_tick + 1),
@@ -777,7 +815,7 @@ def build_encounter_rows(
                 "front_cone_fraction": float(len(enc) / max(1, end_tick - start_tick + 1)),
                 "aim_error_at_cone_entry": float(enc["aim_error_deg"].iloc[0]),
                 # Compatibility fields for the frozen model and existing parquet consumers.
-                "visible_ratio": 1.0,
+                "visible_ratio": 1.0 if legacy_encounters else np.nan,
                 "time_to_first_shot": float(first_shot - start_tick) if pd.notna(first_shot) else np.nan,
                 "time_to_first_damage": float(first_damage - start_tick) if pd.notna(first_damage) else np.nan,
                 "aim_error_at_first_visible": float(enc["aim_error_deg"].iloc[0]),
@@ -796,10 +834,10 @@ def build_encounter_rows(
                 "pre_shot_aim_error_mean": _mean(pre_shot_errors) if pre_shot_errors else np.nan,
                 "pre_shot_aim_error_std": _std(pre_shot_errors) if pre_shot_errors else np.nan,
                 "acquire_to_shot_lag": float(first_shot - aim_lock_tick) if pd.notna(first_shot) and pd.notna(aim_lock_tick) else np.nan,
-                "snap_velocity_early_max": max(early_vel) if early_vel else np.nan,
-                "snap_velocity_to_shot_max": max(to_shot_vel) if to_shot_vel else np.nan,
-                "snap_jerk_early_max": max(early_jerk) if early_jerk else np.nan,
-                "snap_jerk_to_shot_max": max(to_shot_jerk) if to_shot_jerk else np.nan,
+                "snap_velocity_early_max": motion.pop("snap_velocity_early_max"),
+                "snap_velocity_to_shot_max": motion.pop("snap_velocity_to_shot_max"),
+                "snap_jerk_early_max": motion.pop("snap_jerk_early_max"),
+                "snap_jerk_to_shot_max": motion.pop("snap_jerk_to_shot_max"),
                 "mouse_delta_abs_mean": _mean(mouse_abs) if mouse_abs else np.nan,
                 "mouse_delta_abs_p90": _quantile(mouse_abs, 0.90) if mouse_abs else np.nan,
                 "mouse_delta_abs_max": max(mouse_abs) if mouse_abs else np.nan,
@@ -815,7 +853,7 @@ def build_encounter_rows(
                 "shot_rate_per_128": float(len(shot_rows) * 128.0 / max(1, end_tick - start_tick + 1)),
                 "mean_shot_gap": _mean(shot_gaps) if shot_gaps else np.nan,
                 "damage_count": int(len(damage_rows)),
-                "damage_total": float(len(damage_rows)),
+                "damage_total": float(len(damage_rows)) if legacy_encounters else _damage_total(damage_rows),
                 "ended_in_damage": bool(not damage_rows.empty),
                 "ended_in_kill_within_y": bool(not kill_rows.empty),
                 "kill_tick": float(kill_rows["kill_tick"].min()) if not kill_rows.empty else np.nan,
@@ -833,8 +871,10 @@ def build_encounter_rows(
         )
 
     if not out:
-        return empty_encounters_df()
+        return empty_encounters_df(legacy_encounters=legacy_encounters)
     df = pd.DataFrame(out).drop_duplicates(subset=["encounter_id"]).sort_values(["round_num", "start_tick", "attacker_steamid"])
+    if not legacy_encounters:
+        df["encounter_version"] = ENCOUNTER_VERSION
     return df
 
 
@@ -856,11 +896,15 @@ def prepare_match_indexes(match: cs2cd_adapter.CS2CDMatch):
     return names, (tick_index, shot_index, damage_index)
 
 
-def build_match_outputs(match: cs2cd_adapter.CS2CDMatch, *, prepared=None) -> tuple[pd.DataFrame, pd.DataFrame]:
+def build_match_outputs(
+    match: cs2cd_adapter.CS2CDMatch, *, prepared=None, legacy_encounters: bool = False,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     names, (tick_index, shot_index, damage_index) = prepared or prepare_match_indexes(match)
     kill_index = build_pair_index(match.kills.copy(), "kill_tick")
     kill_rows = build_kill_rows(match, tick_index, shot_index, names=names)
-    encounter_rows = build_encounter_rows(match, tick_index, shot_index, damage_index, kill_index, names=names)
+    encounter_rows = build_encounter_rows(
+        match, tick_index, shot_index, damage_index, kill_index, names=names, legacy_encounters=legacy_encounters,
+    )
     return kill_rows, encounter_rows
 
 
@@ -873,10 +917,30 @@ def _demo_paths(split: str, match_id: str) -> tuple[str, Path, Path, Path, Path]
     return demo_id, demo_dir, out_path, encounter_out_path, meta_path
 
 
+def _current_cache(kills: Path, encounters: Path, meta: Path, overwrite: bool) -> bool:
+    if overwrite or not encounters.exists():
+        return False
+    metadata = json.loads(meta.read_text(encoding="utf-8")) if meta.is_file() else {}
+    stale = (
+        f"{encounters} is unversioned or stale. Set NULLCS_PROCESSED_DIR to a new output directory "
+        "or deliberately rebuild the whole cohort with --overwrite."
+    )
+    if metadata.get("encounter_version") != ENCOUNTER_VERSION:
+        raise ValueError(stale)
+    # A copied or interrupted cache may have a sidecar from a different build.
+    try:
+        version = encounter_version(pd.read_parquet(encounters, columns=["encounter_version"]))
+    except (KeyError, ValueError) as exc:
+        raise ValueError(stale) from exc
+    if version != ENCOUNTER_VERSION:
+        raise ValueError(stale)
+    return kills.is_file()
+
+
 def process_one_match(split: str, match_id: str, overwrite: bool) -> tuple[str, str, str | None]:
     demo_id, demo_dir, out_path, encounter_out_path, meta_path = _demo_paths(split, match_id)
     try:
-        if out_path.exists() and encounter_out_path.exists() and not overwrite:
+        if _current_cache(out_path, encounter_out_path, meta_path, overwrite):
             return "skipped", demo_id, None
 
         match = cs2cd_adapter.load_match(split, match_id)
@@ -887,20 +951,12 @@ def process_one_match(split: str, match_id: str, overwrite: bool) -> tuple[str, 
 
         kill_rows.to_parquet(out_path, index=False)
         encounter_rows.to_parquet(encounter_out_path, index=False)
-        meta_path.write_text(
-            (
-                "{\n"
-                f'  "demo_id": "{match.demo_id}",\n'
-                f'  "split": "{split}",\n'
-                f'  "match_id": "{match_id}",\n'
-                f'  "map_name": "{match.map_name}",\n'
-                f'  "n_kills": {int(len(kill_rows))},\n'
-                f'  "n_encounters": {int(len(encounter_rows))},\n'
-                f'  "n_cheaters_annotated": {int(len(match.cheater_ids))}\n'
-                "}\n"
-            ),
-            encoding="utf-8",
-        )
+        meta_path.write_text(json.dumps({
+            "demo_id": match.demo_id, "split": split, "match_id": match_id, "map_name": match.map_name,
+            "encounter_version": ENCOUNTER_VERSION,
+            "n_kills": len(kill_rows), "n_encounters": len(encounter_rows),
+            "n_cheaters_annotated": len(match.cheater_ids),
+        }, indent=2) + "\n", encoding="utf-8")
         return "built", demo_id, None
     except Exception as exc:
         err = "".join(traceback.format_exception_only(type(exc), exc)).strip()
@@ -918,8 +974,8 @@ def process_split(split: str, max_matches: int | None, overwrite: bool, workers:
 
     todo: list[str] = []
     for mid in ids:
-        _, _, out_path, encounter_out_path, _ = _demo_paths(split, mid)
-        if out_path.exists() and encounter_out_path.exists() and not overwrite:
+        _, _, out_path, encounter_out_path, meta_path = _demo_paths(split, mid)
+        if _current_cache(out_path, encounter_out_path, meta_path, overwrite):
             skipped += 1
         else:
             todo.append(mid)

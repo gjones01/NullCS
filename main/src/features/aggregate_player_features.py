@@ -17,7 +17,11 @@ from src.utils.project_paths import DEMOS_ROOT, PROCESSED_ROOT
 from src.utils.console import safe_print
 # Shared verbatim with src/utils/demo_labels.py (AUDIT.md F10).
 from src.utils.demo_labels import _split_steamids, ensure_columns_pl
-from src.utils.feature_contract import LONG_RANGE_METRES, MIN_KILLS, MISSING_ATTACKERS
+from src.utils.sides import normalize_side
+from src.utils.feature_contract import (
+    LONG_RANGE_METRES, MIN_KILLS, MISSING_ATTACKERS, ENCOUNTER_VERSION,
+    FEATURE_CONTRACT_VERSION, artifact_digest, encounter_version,
+)
 from src.utils.training_mode import player_features_path, player_features_summary_path, resolve_train_data_mode, source_of_demo_id
 from src.models.encounter_nn import encounter_player_feature_path
 
@@ -588,6 +592,25 @@ def build_encounter_row(g: pd.DataFrame, *, joint_only: bool = False) -> dict[st
     return row
 
 
+def apply_long_range_rates(agg: pd.DataFrame, *, legacy: bool) -> None:
+    """Use the same opportunity counts for training, inference and bootstrap draws."""
+    n_long = agg["long_range_kills_with_rt"]
+    if legacy:
+        agg["prefire_long_range_rate"] = [laplace(s, n) for s, n in zip(agg["prefire_long_range_count"], agg["n_kills"])]
+        agg["long_range_fast_rt_rate"] = [laplace(s, n) for s, n in zip(agg["long_range_fast_rt_count"], n_long)]
+        agg["long_range_fast_rt_rate_4"] = [laplace(s, n) for s, n in zip(agg["long_range_fast_rt_4_count"], n_long)]
+        return
+
+    # V2 rates are conditional on at least one timed long-range opportunity.
+    denominator = n_long.replace(0, np.nan) + 2 * LAPLACE_ALPHA
+    for count, rate in (
+        ("prefire_long_range_count", "prefire_long_range_rate"),
+        ("long_range_fast_rt_count", "long_range_fast_rt_rate"),
+        ("long_range_fast_rt_4_count", "long_range_fast_rt_rate_4"),
+    ):
+        agg[rate] = (agg[count] + LAPLACE_ALPHA) / denominator
+
+
 def aggregate_kill_and_encounter_frames(
     kill_df: pd.DataFrame,
     encounter_df: pd.DataFrame | None = None,
@@ -595,9 +618,13 @@ def aggregate_kill_and_encounter_frames(
     shrinkage_fit_demo_ids: set[str] | None = None,
     shrinkage_references: dict[str, float] | None = None,
     long_range_metres: float = LONG_RANGE_METRES,
+    feature_version: int = FEATURE_CONTRACT_VERSION,
 ) -> pd.DataFrame:
     if shrinkage_fit_demo_ids is not None and shrinkage_references is not None:
         raise ValueError("Supply fit demos or saved shrinkage references, not both")
+    if feature_version not in (1, FEATURE_CONTRACT_VERSION):
+        raise ValueError("Unsupported feature version")
+    legacy = feature_version == 1
     if isinstance(kill_df, pl.DataFrame):
         if kill_df.is_empty():
             return pd.DataFrame()
@@ -627,6 +654,12 @@ def aggregate_kill_and_encounter_frames(
 
     if all_kills.is_empty():
         return pd.DataFrame(columns=[*key_cols, "n_players", "n_kills_with_rt"])
+    if not legacy:
+        # Polars sorts NaN above finite numbers. It must never pass a range cutoff.
+        all_kills = all_kills.with_columns(
+            pl.when(pl.col(c).is_finite()).then(pl.col(c)).otherwise(None).alias(c)
+            for c in ("distance", "rt_ticks")
+        )
     weapon_family_expr = (
         pl.when(pl.col("weapon").str.to_lowercase().is_in(["ak47", "m4a1", "m4a1_silencer", "famas", "galilar", "aug", "sg556"]))
         .then(pl.lit("rifle"))
@@ -777,6 +810,8 @@ def aggregate_kill_and_encounter_frames(
             if source_col not in all_encounters.columns:
                 continue
             col = pl.col(source_col).cast(pl.Float64, strict=False)
+            if not legacy and source_col in {"damage_total", "visible_ratio"}:
+                col = col.fill_nan(None)
             prefix = cfg["prefix"]
             enc_exprs.extend(
                 [
@@ -787,12 +822,18 @@ def aggregate_kill_and_encounter_frames(
                     col.std(ddof=1).alias(f"{prefix}_std"),
                 ]
             )
-            low = cfg.get("low")
-            high = cfg.get("high")
-            if low is not None:
-                enc_exprs.append(((((col <= low).sum()) + LAPLACE_ALPHA) / (pl.len() + (2.0 * LAPLACE_ALPHA))).alias(f"{prefix}_low_rate"))
-            if high is not None:
-                enc_exprs.append(((((col >= high).sum()) + LAPLACE_ALPHA) / (pl.len() + (2.0 * LAPLACE_ALPHA))).alias(f"{prefix}_high_rate"))
+            for direction in ("low", "high"):
+                threshold = cfg.get(direction)
+                if threshold is None:
+                    continue
+                hits = (col <= threshold) if direction == "low" else (col >= threshold)
+                # Missing HP or unmeasured visibility is not a negative trial.
+                measured_only = not legacy and source_col in {"damage_total", "visible_ratio"}
+                n = col.count() if measured_only else pl.len()
+                rate = (hits.sum() + LAPLACE_ALPHA) / (n + 2.0 * LAPLACE_ALPHA)
+                if measured_only:
+                    rate = pl.when(n > 0).then(rate).otherwise(None)
+                enc_exprs.append(rate.alias(f"{prefix}_{direction}_rate"))
 
         if "ended_in_kill_within_y" in all_encounters.columns:
             enc_exprs.append(((((pl.col("ended_in_kill_within_y").cast(pl.Int64).sum()) + LAPLACE_ALPHA) / (pl.len() + (2.0 * LAPLACE_ALPHA))).alias("enc_kill_end_rate")))
@@ -807,7 +848,8 @@ def aggregate_kill_and_encounter_frames(
         enc_agg = all_encounters.group_by(key_cols, maintain_order=True).agg(enc_exprs)
         if "attacker_side" in all_encounters.columns:
             side_agg = all_encounters.with_columns(
-                pl.col("attacker_side").cast(pl.Utf8).str.to_lowercase().str.strip_chars()
+                (pl.col("attacker_side").cast(pl.Utf8).str.to_lowercase().str.strip_chars() if legacy else
+                 pl.col("attacker_side").cast(pl.Utf8).map_elements(normalize_side, return_dtype=pl.Utf8))
             ).group_by(key_cols, maintain_order=True).agg(
                 (pl.col("attacker_side") == "ct").sum().cast(pl.Float64).alias("enc_ct_n"),
                 (pl.col("attacker_side") == "t").sum().cast(pl.Float64).alias("enc_t_n"),
@@ -878,12 +920,10 @@ def aggregate_kill_and_encounter_frames(
     agg["rt_le_2_rate"] = [laplace(s, n) for s, n in zip(agg["rt_le_2_count"], agg["rt_n"])]
     agg["rt_le_4_rate"] = [laplace(s, n) for s, n in zip(agg["rt_le_4_count"], agg["rt_n"])]
     agg["prefire_rate"] = [laplace(s, n) for s, n in zip(agg["prefire_count"], agg["n_kills"])]
-    agg["prefire_long_range_rate"] = [laplace(s, n) for s, n in zip(agg["prefire_long_range_count"], agg["n_kills"])]
     agg["prefire_repeat_victims"] = [laplace(s, n) for s, n in zip(agg["prefire_victim_n"], agg["n_victims"])]
     agg["thrusmoke_kill_rate"] = [laplace(s, n) for s, n in zip(agg["thrusmoke_kills"], agg["n_kills"])]
     agg["thrusmoke_round_rate"] = [laplace(s, n) for s, n in zip(agg["thrusmoke_rounds"], agg["rounds_played"])]
-    agg["long_range_fast_rt_rate"] = [laplace(s, n) for s, n in zip(agg["long_range_fast_rt_count"], agg["long_range_kills_with_rt"])]
-    agg["long_range_fast_rt_rate_4"] = [laplace(s, n) for s, n in zip(agg["long_range_fast_rt_4_count"], agg["long_range_kills_with_rt"])]
+    apply_long_range_rates(agg, legacy=legacy)
 
     agg["rifle_kill_share"] = [laplace(s, n) for s, n in zip(agg["rifle_kills"], agg["n_kills"])]
     agg["pistol_kill_share"] = [laplace(s, n) for s, n in zip(agg["pistol_kills"], agg["n_kills"])]
@@ -912,13 +952,18 @@ def aggregate_kill_and_encounter_frames(
     if "enc_kill_end_rate" in agg.columns and "enc_visible_ratio_low_rate" in agg.columns:
         base = agg["enc_kill_end_rate"].replace(0, np.nan)
         agg["enc_low_vis_precision_retention"] = (agg.get("enc_low_vis_kill_pressure", 0.0) / base).clip(lower=0.0, upper=1.5)
+    if not legacy and "enc_visible_ratio_low_rate" in agg:
+        unobserved = agg["enc_visible_ratio_low_rate"].isna()
+        for col in ("enc_low_vis_kill_pressure", "enc_low_vis_preacquire_pressure", "enc_low_vis_precision_retention"):
+            if col in agg:
+                agg.loc[unobserved, col] = np.nan
     if "enc_aim_acquire_low_rate" in agg.columns and "enc_aim_error_min_low_rate" in agg.columns:
         agg["enc_process_abnormality"] = (
             agg["enc_aim_acquire_low_rate"].fillna(0.0) * 0.24
             + agg["enc_aim_error_min_low_rate"].fillna(0.0) * 0.22
             + agg.get("enc_shot_before_acquire_rate", 0.0) * 0.22
-            + agg.get("enc_low_vis_precision_retention", 0.0) * 0.18
-            + agg.get("enc_visible_ratio_low_rate", 0.0) * 0.14
+            + agg.get("enc_low_vis_precision_retention", pd.Series(0.0, index=agg.index)).fillna(0.0) * 0.18
+            + agg.get("enc_visible_ratio_low_rate", pd.Series(0.0, index=agg.index)).fillna(0.0) * 0.14
         ).clip(lower=0.0, upper=1.5)
     if "enc_aim_collapse_rate_high_rate" in agg.columns and "enc_preshot_err_low_rate" in agg.columns:
         agg["enc_snap_process_score"] = (
@@ -1065,7 +1110,8 @@ def aggregate_kill_and_encounter_frames(
     }
     for base_col, (pct_col, z_col) in norm_map.items():
         if base_col in agg.columns:
-            agg = add_demo_norms(agg, base_col, pct_col, z_col)
+            agg = add_demo_norms(agg, base_col, pct_col, z_col,
+                                 midpoint=not legacy and base_col in {"prefire_long_range_rate", "long_range_fast_rt_rate_4"})
 
     aim_process = agg.get("aim_process_global_score", pd.Series(0.0, index=agg.index)).fillna(0.0)
     snap_process = agg.get("enc_snap_process_score", pd.Series(0.0, index=agg.index)).fillna(0.0)
@@ -1160,11 +1206,14 @@ def aggregate_kill_and_encounter_frames(
     return agg
 
 
-def add_demo_norms(df: pd.DataFrame, base_col: str, pct_col: str, z_col: str) -> pd.DataFrame:
+def add_demo_norms(df: pd.DataFrame, base_col: str, pct_col: str, z_col: str, *, midpoint: bool = False) -> pd.DataFrame:
     grp = df.groupby("demo_id")[base_col]
     mean = grp.transform("mean")
     std = grp.transform("std")
     rank = grp.rank(method="average", pct=True)
+    if midpoint:
+        # Mid-distribution ranks keep a complete tie at 0.5 regardless of lobby size.
+        rank = rank - 0.5 / grp.transform("count").replace(0, np.nan)
     df[pct_col] = rank
     df[z_col] = (df[base_col] - mean) / std.replace(0, np.nan)
     return df
@@ -1291,12 +1340,11 @@ def main():
     all_encounters = pl.concat(encounter_dfs, how="diagonal_relaxed", rechunk=True) if encounter_dfs else pl.DataFrame()
     print(f"[INFO] total kill rows: {all_kills.height}")
     print(f"[INFO] total encounter rows: {all_encounters.height}")
+    if encounter_dfs and encounter_version(all_encounters) != ENCOUNTER_VERSION:
+        raise ValueError("Legacy encounters. Rebuild the cohort in a separate processed directory before aggregation.")
 
     agg = aggregate_kill_and_encounter_frames(all_kills, all_encounters)
-    if not agg.empty:
-        shrinkage_stats_path(PROCESSED_ROOT, train_mode).write_text(
-            json.dumps(agg.attrs["shrinkage_references"], indent=2, allow_nan=False), encoding="utf-8"
-        )
+    references = agg.attrs["shrinkage_references"]
     before_min_kills = int(agg.attrs.get("player_rows_before_min_kills", len(agg)))
 
     encounter_stack_path = encounter_player_feature_path(PROCESSED_ROOT, train_mode)
@@ -1309,6 +1357,10 @@ def main():
         except Exception:
             use_encounter_stack = False
     if use_encounter_stack:
+        if encounter_manifest.get("encounter_version", 1) != ENCOUNTER_VERSION:
+            raise ValueError("Legacy NN predictions. Regenerate them on the current encounter cohort.")
+        if encounter_manifest.get("player_features_sha256") != artifact_digest(encounter_stack_path):
+            raise ValueError("NN player features do not match their training manifest")
         stacked = pd.read_parquet(encounter_stack_path)
         if not stacked.empty and {"demo_id", "attacker_steamid"}.issubset(stacked.columns):
             stacked = stacked.copy()
@@ -1316,13 +1368,16 @@ def main():
             stacked["attacker_steamid"] = stacked["attacker_steamid"].astype(str).str.strip()
             agg["demo_id"] = agg["demo_id"].astype(str)
             agg["attacker_steamid"] = agg["attacker_steamid"].astype(str).str.strip()
-            agg = agg.merge(stacked, on=["demo_id", "attacker_steamid"], how="left")
+            agg = agg.merge(stacked, on=["demo_id", "attacker_steamid"], how="left", validate="one_to_one")
             print(f"[INFO] merged encounter NN player features from {encounter_stack_path}")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if out_path.exists() and not OVERWRITE:
         raise FileExistsError(f"{out_path} exists and OVERWRITE=False")
 
+    shrinkage_stats_path(PROCESSED_ROOT, train_mode).write_text(
+        json.dumps(references, indent=2, allow_nan=False), encoding="utf-8"
+    )
     agg.to_parquet(out_path, index=False)
     print(f"[OK] wrote: {out_path}")
     print(f"[INFO] rows (player-demo): {len(agg)}")
@@ -1332,8 +1387,12 @@ def main():
         "train_data_mode": train_mode,
         "input_root": str(IN_ROOT),
         "output_path": str(out_path),
+        "table_sha256": artifact_digest(out_path),
+        "encounter_manifest_sha256": artifact_digest(encounter_manifest_path) if use_encounter_stack else None,
+        "shrinkage_references": references,
         "cheater_csv": str(CHEATER_CSV),
         "filters": {
+            "feature_contract_version": FEATURE_CONTRACT_VERSION,
             "long_range_metres": LONG_RANGE_METRES,
             "MIN_KILLS": MIN_KILLS,
             "FAST_RT_TICKS": FAST_RT_TICKS,

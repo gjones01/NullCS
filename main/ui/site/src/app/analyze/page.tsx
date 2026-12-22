@@ -6,7 +6,7 @@ import publishedRelease from "@/lib/published-desktop-release.json";
 
 export const metadata: Metadata = { title: "Download NullCS" };
 
-const reportCapture = "/assets/observatory/desktop-results.png";
+const reportCapture = "/assets/observatory/desktop-results-beta5.png";
 
 export default function AnalyzePage() {
   const download = desktopReleaseUrl(process.env.NULLCS_DESKTOP_DOWNLOAD_URL ?? publishedRelease.downloadUrl);
@@ -54,8 +54,8 @@ export default function AnalyzePage() {
             WINDOWS 10/11 / 64-BIT / RUNS ON YOUR COMPUTER
           </p>
           <p className="download-status">
-            This beta uses the earlier models. The newer model is still being
-            tested and has not replaced this download. See the research notes for current limitations.
+            Beta 5 includes the retrained models. The report now groups repeated hits
+            within a fight and shows long-range timing only when the replay supports it.
           </p>
         </div>
         <div className="download-art">

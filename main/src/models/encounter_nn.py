@@ -14,7 +14,10 @@ import torch
 from torch import nn
 
 
+from src.utils.feature_contract import encounter_version
+
 ENCOUNTER_META_COLUMNS = {
+    "encounter_version",
     "demo_id",
     "map_name",
     "round_num",
@@ -379,7 +382,7 @@ def demo_id_loader_supported(demo_id: str) -> bool:
     return Path(raw_source).exists()
 
 
-def _load_match_for_demo_id(demo_id: str):
+def _load_match_for_demo_id(demo_id: str, *, use_damage_events: bool = False):
     cs2cd_adapter = _load_local_module("_nullcs_cs2cd_adapter", ("src", "adapters", "cs2cd_adapter.py"))
     demoparser2_local = _load_local_module("_nullcs_demoparser2_local", ("src", "adapters", "demoparser2_local.py"))
     build_mod = _load_local_module("_nullcs_build_cs2cd_engagement_features", ("src", "features", "build_cs2cd_engagement_features.py"))
@@ -396,7 +399,7 @@ def _load_match_for_demo_id(demo_id: str):
         source_demo = Path(str(meta.get("source_demo", "")))
         if not source_demo.exists():
             raise FileNotFoundError(f"Missing source demo for {demo_id}: {source_demo}")
-        match = load_demoparser2_demo(source_demo, demo_id=demo_id)
+        match = load_demoparser2_demo(source_demo, demo_id=demo_id, include_damage_amounts=use_damage_events)
     elif demo_id.startswith("CS2CD_"):
         prefix = "CS2CD_"
         suffix = demo_id[len(prefix) :]
@@ -413,14 +416,14 @@ def _load_match_for_demo_id(demo_id: str):
         demo_path = RAW_UPLOADS_ROOT / demo_id / f"{demo_id}.dem"
         if not demo_path.exists():
             raise FileNotFoundError(f"Missing raw uploaded demo for {demo_id}: {demo_path}")
-        match = load_demoparser2_demo(demo_path, demo_id=demo_id)
+        match = load_demoparser2_demo(demo_path, demo_id=demo_id, include_damage_amounts=use_damage_events)
     else:
         meta_path = DEMOS_ROOT / demo_id / "meta.json"
         if meta_path.exists():
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             source_demo = Path(str(meta.get("source_demo", "")))
             if source_demo.exists():
-                match = load_demoparser2_demo(source_demo, demo_id=demo_id)
+                match = load_demoparser2_demo(source_demo, demo_id=demo_id, include_damage_amounts=use_damage_events)
             else:
                 raise FileNotFoundError(f"Unsupported demo source for temporal model: {demo_id}")
         else:
@@ -462,7 +465,10 @@ def build_temporal_sequences_for_demo(encounters: pd.DataFrame, seq_len: int = 3
 
     cols = channel_cols or temporal_channel_columns()
     demo_id = str(encounters["demo_id"].iloc[0])
-    tick_index, shot_index, damage_index = indexes if indexes is not None else _load_match_for_demo_id(demo_id)
+    # The temporal damage channels must see the same events as the window builder.
+    if indexes is None:
+        indexes = _load_match_for_demo_id(demo_id, use_damage_events=encounter_version(encounters) >= 2)
+    tick_index, shot_index, damage_index = indexes
     seqs = np.zeros((len(encounters), len(cols), seq_len), dtype=np.float32)
 
     def _event_distances(ticks: np.ndarray, event_ticks: set[int]) -> tuple[np.ndarray, np.ndarray]:
@@ -612,9 +618,12 @@ def score_to_band(score: float) -> str:
     return "minimal"
 
 
-def aggregate_encounter_scores(scored: pd.DataFrame, *, semantics: str = "legacy-v1") -> pd.DataFrame:
+def aggregate_encounter_scores(scored: pd.DataFrame, *, semantics: str | None = None) -> pd.DataFrame:
     # Existing weights were fitted with positional masks after score sorting.
     # Corrected models must opt in explicitly; never change released inputs silently.
+    version = encounter_version(scored)
+    if semantics is None:
+        semantics = "aligned-v2" if version == 2 else "legacy-v1"
     if semantics not in {"legacy-v1", "aligned-v2"}:
         raise ValueError(f"Unknown encounter aggregation semantics: {semantics}")
     if scored.empty:
@@ -668,7 +677,10 @@ def aggregate_encounter_scores(scored: pd.DataFrame, *, semantics: str = "legacy
                 "enn_high_rate": float((scores >= 0.6).mean()),
                 "enn_very_high_rate": float((scores >= 0.8).mean()),
                 "enn_hard_mean": float(conditional_scores[hard_mask.values].mean()) if hard_mask.any() else float(scores.mean()),
-                "enn_low_vis_mean": float(conditional_scores[low_vis_mask.values].mean()) if low_vis_mask.any() else float(scores.mean()),
+                "enn_low_vis_mean": (
+                    float(conditional_scores[low_vis_mask.values].mean()) if low_vis_mask.any()
+                    else (float(scores.mean()) if version == 1 else np.nan)
+                ),
                 "enn_kill_end_mean": float(scores[g["encounter_nn_kill_end"] >= 0.5].mean()) if (g["encounter_nn_kill_end"] >= 0.5).any() else float(scores.mean()),
                 "enn_score_concentration": concentration,
             }

@@ -1,14 +1,14 @@
 # NullCS
 
-## Community desktop beta
+## Windows desktop 0.1.0-beta.5
 
-Download the Windows x64 installer from [GitHub Releases](https://github.com/gjones01/NullCS/releases). This beta is unsigned; Windows may show an unknown-publisher warning. Do not disable security protections. Automatic updates are not configured yet: check Releases for new versions.
+Download the Windows x64 installer from [GitHub Releases](https://github.com/gjones01/NullCS/releases/tag/v0.1.0-beta.5). This beta is unsigned; Windows may show an unknown-publisher warning. Do not disable security protections. Automatic updates are not configured yet: check Releases for new versions.
 
 Analyze a local CS2 `.dem` up to 1 GiB, review the ranked players, and save a plain-text report. Processing stays on your computer. Scores are research signals, not cheating verdicts. Read [release/setup requirements](DESKTOP_RELEASE.md) and [attributions](NOTICE.md).
 
 Original NullCS code and original model artifacts are GPL-3.0-only; third-party materials retain their own licenses. See [LICENSE](LICENSE). Contributions submitted for inclusion must be available under this license; contributors retain their copyrights.
 
-To build the desktop app, use Windows x64/Python 3.13, install `main/ui/web/scripts/requirements-desktop.lock.txt` in a fresh environment, and set `NULLCS_RELEASE_PYTHON` to its Python executable. Download the matching `nullcs-model-artifacts.zip` release asset, verify it against `SHA256SUMS.txt`, and extract its contents into `main/data/processed/models/`. Install the web dependencies with `npm ci` in `main/ui/web`, then run `npm run desktop:build`. The installer does not require an installed Python runtime. Building also requires Rust and the Windows desktop build tools documented in DESKTOP_RELEASE.md.
+To build the desktop app, use Windows x64/Python 3.13, install `main/ui/web/scripts/requirements-desktop.lock.txt` in a fresh environment, and set `NULLCS_RELEASE_PYTHON` to its Python executable. Download the matching `nullcs-model-artifacts.zip` release asset, verify it against `SHA256SUMS.txt`, and extract its contents into `main/data/processed/` (the archive includes the `models/` directory). Install the web dependencies with `npm ci` in `main/ui/web`, then run `npm run desktop:build`. The installer does not require an installed Python runtime. Building also requires Rust and the Windows desktop build tools documented in DESKTOP_RELEASE.md.
 
 NullCS reads Counter-Strike 2 demo files and turns them into a ranked list of
 players worth a human look, together with the measurements that pushed each score
@@ -33,7 +33,7 @@ CS2 .dem file
   -> per-tick parse tables
   -> short windows around each engagement
   -> window model (aim, mouse and spotted-state changes before the shot)
-  -> per-player match features (~450 numbers per player)
+  -> per-player match features (449 numbers per player)
   -> ranking model
   -> ranked players plus the evidence rows behind each score
 ```
@@ -43,20 +43,26 @@ Two models, deliberately separate:
 1. **Window model (CNN).** Reads short tick sequences around a fight: aim error,
    mouse movement, view/command gaps, spotted flags, movement, shot timing. It scores
    windows, never players.
-2. **Ranking model (XGBoost).** Uses ~450 per-player numbers, including summaries
+2. **Ranking model (XGBoost).** Uses 449 per-player numbers, including summaries
    of the window scores, to rank the players inside one demo.
 
 ## Current benchmark
 
-The October 2026 internal evaluation scored 6,886 player-match records across 860
-matches. Raw model scores reached **0.957 ROC-AUC** and **0.797 average precision**.
-A positively labeled player ranked first in 270 of 317 positive-label matches
-(85.2%), and in the top three in 288 (90.9%).
+Beta 5 ships a retrained encounter CNN, XGBoost ranker and sigmoid calibrator.
+We rebuilt 895 replays, merged overlapping hit windows for each attacker and
+target, recovered firearm hits in older pro demos and corrected the long-range
+cutoff to 38.1 metres. The data yielded 173,072 encounters.
 
-These results describe the new research pipeline, not the existing installer.
-Calibration still needs work before replacement weights can be released.
-Read [results](RESULTS.md) and [research notes](RESEARCH_VALIDATION.md) for the
-method, limitations and reproduction steps.
+We held out whole matches at every stage of evaluation. Across 6,886 eligible
+player records from 860 matches, raw scores reached **0.8043 average precision**
+and **0.9617 ROC-AUC**. A labeled player ranked first in 276 of 293 matches
+with an eligible positive (94.2%). Random ordering would average 64.4%.
+
+At a review score of 50, 80 of 567 matches without eligible positive labels
+had at least one flag. The models missed 197 of 992 positive labels. These
+internal estimates depend on the labels and mix of matches. Use scores to
+prioritize replay review. See [results and previous runs](RESULTS.md),
+[methodology](METHODOLOGY.md) and [rebuild instructions](docs/DeepSeekValidation.md).
 
 ## What it tends to find
 
@@ -81,5 +87,4 @@ ship raw demos, private match data, secrets or enforcement tooling.
 ## Credits and licence
 
 Built on [`demoparser2`](https://github.com/LaihoE/demoparser) by LaihoE and
-contributors. No open-source licence is granted; the documentation is public for
-review and transparency.
+contributors. See [NOTICE.md](NOTICE.md) for third-party credits and [LICENSE](LICENSE) for the project licence.

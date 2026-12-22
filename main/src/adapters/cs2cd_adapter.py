@@ -198,6 +198,46 @@ def _shots_table(events_json: dict[str, Any]) -> pd.DataFrame:
     return pd.DataFrame(out)
 
 
+def attach_health_damage(bullets: pd.DataFrame, hurts: pd.DataFrame) -> pd.DataFrame:
+    """Align player_hurt HP to bullet_damage, keeping one row per bullet hit.
+
+    The two streams use the same match-global tick (which determines the round).
+    Shotguns can produce several hits for one pair at the very same tick. Only
+    the group sum is used, so order inside such a group does not affect features.
+    Missing, ambiguous or malformed groups have unknown HP, never guessed damage.
+    """
+    out = bullets.copy()
+    out["dmg_health"] = float("nan")
+    required = {"tick", "attacker_steamid", "user_steamid", "dmg_health"}
+    if out.empty or hurts.empty or not required.issubset(hurts.columns):
+        return out
+
+    # The attacker can also inflict grenade or fire damage on this exact tick.
+    if "weapon" in hurts:
+        weapon = hurts["weapon"].astype("string").str.strip().str.lower().str.removeprefix("weapon_")
+        hurts = hurts[~weapon.str.contains("grenade|inferno|molotov|flashbang|knife|bayonet|decoy", na=False)]
+    h = hurts[list(required)].rename(columns={"user_steamid": "victim_steamid"}).copy()
+    for col in ("attacker_steamid", "victim_steamid"):
+        h[col] = h[col].astype("string").str.strip()
+    h["tick"] = pd.to_numeric(h["tick"], errors="coerce")
+    h = h.dropna(subset=["tick", "attacker_steamid", "victim_steamid"])
+    amount = pd.to_numeric(h["dmg_health"].astype("string"), errors="coerce")
+    h["dmg_health"] = amount.where(amount.ge(0) & amount.mod(1).eq(0))
+
+    keys = ["tick", "attacker_steamid", "victim_steamid"]
+    groups = h.groupby(keys, sort=False)
+    # Reject the entire key if *any* of its records is missing HP. Pairing by
+    # occurrence then prevents a many-to-many join from multiplying pellet hits.
+    h["_hits"] = groups["dmg_health"].transform("size")
+    h["_slot"] = groups.cumcount()
+    h = h[h["_hits"] == groups["dmg_health"].transform("count")]
+    hits = out.groupby(keys, sort=False)
+    left = out[keys].assign(_hits=hits["tick"].transform("size"), _slot=hits.cumcount())
+    matched = left.merge(h, how="left", on=[*keys, "_hits", "_slot"], validate="1:1")
+    out["dmg_health"] = matched["dmg_health"].to_numpy(dtype=float, na_value=float("nan"))
+    return out
+
+
 def _damages_table(events_json: dict[str, Any]) -> pd.DataFrame:
     rows = events_json.get("bullet_damage")
     if not isinstance(rows, list):
@@ -211,6 +251,7 @@ def _damages_table(events_json: dict[str, Any]) -> pd.DataFrame:
                 "in_air",
                 "no_scope",
                 "num_penetrations",
+                "dmg_health",
                 "damage_dir_x",
                 "damage_dir_y",
                 "damage_dir_z",
@@ -243,7 +284,9 @@ def _damages_table(events_json: dict[str, Any]) -> pd.DataFrame:
                 "damage_dir_z": float(row.get("damage_dir_z", float("nan"))),
             }
         )
-    return pd.DataFrame(out)
+    hurts = events_json.get("player_hurt")
+    hurt_rows = [r for r in hurts if isinstance(r, dict)] if isinstance(hurts, list) else []
+    return attach_health_damage(pd.DataFrame(out), pd.DataFrame(hurt_rows))
 
 
 def load_match(split: str, match_id: str) -> CS2CDMatch:

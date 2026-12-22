@@ -1,16 +1,15 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import subprocess
 from datetime import datetime
 from pathlib import Path
 import sys
 
+import numpy as np
 import pandas as pd
-from sklearn.model_selection import GroupKFold, GridSearchCV, RandomizedSearchCV
-from xgboost import XGBClassifier
+from sklearn.model_selection import ParameterGrid, ParameterSampler
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]  # .../main
@@ -19,7 +18,9 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.utils.project_paths import PROCESSED_ROOT
 from src.utils.sample_weights import build_sample_weights
-from src.utils.feature_contract import eligible_players
+from scripts.encounter_stack import EncounterStack, checked_summary, stack_manifest
+from scripts.nested_xgb import RANDOM_STATE, fit_candidate, score_candidates, search_space, shrinkage_inputs
+from src.utils.feature_contract import artifact_digest, eligible_players
 from src.utils.scoring import ensure_no_forbidden_features
 from src.utils.training_mode import (
     default_feature_list_path,
@@ -32,24 +33,8 @@ from src.utils.training_mode import (
 
 
 MODELS_ROOT = PROCESSED_ROOT / "models"
-MODELS_ROOT.mkdir(parents=True, exist_ok=True)
 
-RANDOM_STATE = 42
 N_SPLITS = 5
-
-
-def search_space() -> dict:
-    return {
-        "n_estimators": [400, 800, 1200],
-        "max_depth": [3, 4],
-        "learning_rate": [0.03, 0.05, 0.08],
-        "subsample": [0.8, 1.0],
-        "colsample_bytree": [0.8, 1.0],
-        "min_child_weight": [3, 8],
-        "reg_lambda": [1.0, 5.0],
-        "gamma": [0.0],
-        "reg_alpha": [0.0],
-    }
 
 
 def parse_args() -> argparse.Namespace:
@@ -59,11 +44,14 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Training data mode: local, cs2cd, or merged. Default resolves from env or merged.",
     )
-    ap.add_argument("--search-jobs", type=int, default=1, help="GridSearchCV parallel jobs. Use 1 on Windows if loky fails.")
+    ap.add_argument("--search-jobs", type=int, default=1, help="Number of simultaneous XGBoost candidates.")
+    ap.add_argument("--checkpoint-dir", type=Path, help="Resume identical split features and search candidates.")
     ap.add_argument("--xgb-jobs", type=int, default=4, help="XGBoost internal parallel jobs.")
+    ap.add_argument("--nn-device", choices=["cpu", "cuda"],
+                    help="Device for nested encounter fits. Defaults to --device. Use cpu with CPU-only PyTorch.")
     ap.add_argument("--device", default="cpu", choices=["cpu", "cuda"], help="XGBoost device for model fitting.")
     ap.add_argument("--search-kind", default="random", choices=["random", "grid"], help="Hyperparameter search strategy.")
-    ap.add_argument("--random-iters", type=int, default=72, help="RandomizedSearchCV iterations when --search-kind=random.")
+    ap.add_argument("--random-iters", type=int, default=72, help="Candidates when --search-kind=random.")
     ap.add_argument("--artifact-stem", default=None, help="Optional output artifact stem. Defaults to the mode stem.")
     ap.add_argument(
         "--exclude-features",
@@ -102,10 +90,6 @@ def parse_args() -> argparse.Namespace:
     return ap.parse_args()
 
 
-def sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
 def current_commit_hash() -> str | None:
     try:
         res = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True)
@@ -125,6 +109,7 @@ def main():
     if not data_path.exists():
         raise FileNotFoundError(f"Training table not found for mode={train_mode}: {data_path}")
 
+    aggregate_summary = checked_summary(data_path, train_mode)
     df = pd.read_parquet(data_path)
 
     df = df[df["label"].notna()].copy()
@@ -171,7 +156,9 @@ def main():
         print(f"[INFO] excluded features={excluded_features}")
     ensure_no_forbidden_features(feature_cols, "training feature list")
 
-    X = df[feature_cols].fillna(0.0)
+    stacked = any(c.startswith("enn_") for c in feature_cols)
+    nn_manifest = stack_manifest(PROCESSED_ROOT, train_mode, aggregate_summary, final_training=True) if stacked else None
+    X = df[feature_cols].fillna(0.0).astype(float)
     y = df["label"].values
 
     n_neg = int((y == 0).sum())
@@ -187,88 +174,42 @@ def main():
             f"weighted_positive_rows={weight_stats['weighted_positive_rows']} weighted_demos_found={weight_stats['weighted_demos_found']}"
         )
 
-    base = XGBClassifier(
-        objective="binary:logistic",
-        eval_metric="logloss",
-        tree_method="hist",
-        device=str(args.device),
-        random_state=RANDOM_STATE,
-        n_jobs=int(args.xgb_jobs),
-        scale_pos_weight=scale_pos_weight,
-    )
-
-    param_grid = {**search_space(), "scale_pos_weight": [scale_pos_weight]}
-
+    rows = np.arange(len(y))
     fixed_params = None
-    search = None
     if args.fixed_params_json:
         fixed_params = json.loads(str(args.fixed_params_json))
         if not isinstance(fixed_params, dict) or not fixed_params:
             raise ValueError("--fixed-params-json must decode to a non-empty JSON object.")
-        best_params = {str(k): v for k, v in fixed_params.items()}
-        print("\n[RESULT] Fixed candidate params:")
-        for k, v in best_params.items():
-            print(f"  {k}: {v}")
-        best_model = XGBClassifier(
-            objective="binary:logistic",
-            eval_metric="logloss",
-            tree_method="hist",
-            device=str(args.device),
-            random_state=RANDOM_STATE,
-            n_jobs=int(args.xgb_jobs),
-            scale_pos_weight=scale_pos_weight,
-            **best_params,
-        )
-        best_model.fit(X, y, sample_weight=sample_weights)
+        best_params = dict(fixed_params)
         best_score = None
+        results = pd.DataFrame([{"mode": "fixed_params", "param_set": json.dumps(best_params, sort_keys=True)}])
     else:
-        cv = GroupKFold(n_splits=N_SPLITS)
-        common_search_kwargs = dict(
-            estimator=base,
-            scoring="average_precision",
-            cv=cv.split(X, y, groups=groups),
-            verbose=2,
-            n_jobs=int(args.search_jobs),
-            return_train_score=True,
+        stack = (EncounterStack.load(df, train_mode, aggregate_summary, nn_manifest, args.nn_device or args.device, args.checkpoint_dir)
+                 if stacked else None)
+        params = list(ParameterGrid(search_space()) if args.search_kind == "grid" else
+                      ParameterSampler(search_space(), n_iter=args.random_iters, random_state=RANDOM_STATE))
+        best, aps, _ = score_candidates(
+            X, y, groups, sample_weights, args.xgb_jobs, args.device, params, rows,
+            shrinkage=shrinkage_inputs(df, aggregate_summary, feature_cols),
+            n_splits=N_SPLITS, search_jobs=args.search_jobs, stack=stack, checkpoint_dir=args.checkpoint_dir,
         )
-        if args.search_kind == "grid":
-            search = GridSearchCV(
-                param_grid=param_grid,
-                **common_search_kwargs,
-            )
-        else:
-            search = RandomizedSearchCV(
-                param_distributions=param_grid,
-                n_iter=int(args.random_iters),
-                random_state=RANDOM_STATE,
-                **common_search_kwargs,
-            )
-        search.fit(X, y, sample_weight=sample_weights)
+        best_params = params[best]
+        best_score = float(aps[best].mean())
+        print(f"[RESULT] Best PR-AUC (CV): {best_score}, parameters: {best_params}")
+        results = pd.DataFrame({
+            "params": params, "mean_test_score": aps.mean(axis=1), "std_test_score": aps.std(axis=1),
+            **{f"param_{k}": [p[k] for p in params] for k in best_params},
+            **{f"split{i}_test_score": aps[:, i] for i in range(N_SPLITS)},
+        })
+        results["rank_test_score"] = results.mean_test_score.rank(ascending=False, method="min").astype(int)
+        results = results.sort_values("rank_test_score")
 
-        print("\n[RESULT] Best PR-AUC (CV):", search.best_score_)
-        print("[RESULT] Best params:")
-        for k, v in search.best_params_.items():
-            print(f"  {k}: {v}")
-
-        best_model = search.best_estimator_
-        best_params = dict(search.best_params_)
-        best_score = float(search.best_score_)
+    # The verified global OOF columns are appropriate only for this final fit.
+    best_model = fit_candidate(X, y, rows, sample_weights, args.xgb_jobs, args.device, best_params)
+    MODELS_ROOT.mkdir(parents=True, exist_ok=True)
     best_model.save_model(artifact_paths["model"])
-
     feature_text = "\n".join(feature_cols)
     artifact_paths["features"].write_text(feature_text, encoding="utf-8")
-
-    if search is not None:
-        results = pd.DataFrame(search.cv_results_).sort_values("rank_test_score")
-    else:
-        results = pd.DataFrame(
-            [
-                {
-                    "mode": "fixed_params",
-                    "param_set": json.dumps(best_params, sort_keys=True),
-                }
-            ]
-        )
     results.to_csv(artifact_paths["grid_results"], index=False)
 
     best_params_payload = {
@@ -285,16 +226,17 @@ def main():
     }
     artifact_paths["best_params"].write_text(json.dumps(best_params_payload, indent=2), encoding="utf-8")
 
-    aggregate_summary = {}
-    if summary_path.exists():
-        aggregate_summary = json.loads(summary_path.read_text(encoding="utf-8"))
-
     manifest = {
         "train_data_mode": train_mode,
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "code_commit_hash": current_commit_hash(),
         "training_script": str(Path(__file__)),
         "data_path": str(data_path),
+        "table_sha256": artifact_digest(data_path),
+        "model_sha256": artifact_digest(artifact_paths["model"]),
+        "device": args.device,
+        "nn_device": (args.nn_device or args.device) if stacked and not fixed_params else None,
+        "stack_selection": "none" if not stacked else ("fixed" if fixed_params else "nested"),
         "aggregate_summary_path": str(summary_path),
         "artifact_paths": {k: str(v) for k, v in artifact_paths.items()},
         "row_counts": {
@@ -308,15 +250,16 @@ def main():
         },
         "filters": {
             "n_players": ">= 8",
+            "n_kills_with_rt": ">= 5",
             "group_split": "GroupKFold by demo_id",
         },
         "feature_count": len(feature_cols),
-        "feature_list_sha256": sha256_text(feature_text),
+        "feature_list_sha256": artifact_digest(artifact_paths["features"]),
         "feature_columns": feature_cols,
         "best_score_average_precision": best_score,
         "best_params": best_params,
         "search_kind": "fixed" if fixed_params is not None else args.search_kind,
-        "random_iters": int(args.random_iters) if search is not None and args.search_kind == "random" else None,
+        "random_iters": int(args.random_iters) if fixed_params is None and args.search_kind == "random" else None,
         "artifact_stem": artifact_stem or None,
         "excluded_features": excluded_features,
         "upweight_positive_demos": upweight_positive_demos,

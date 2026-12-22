@@ -387,7 +387,7 @@ export function CinematicExperience({ channels }: { channels: Channel[] }) {
               <span>WINDOWS x64</span>
             </div>
             <Image
-              src="/assets/observatory/desktop-intake.png"
+              src="/assets/observatory/desktop-intake-beta5.png"
               alt="NullCS desktop with the local engine ready to accept a CS2 demo by drag and drop or file selection"
               width={1500}
               height={1000}
@@ -430,9 +430,9 @@ export function CinematicExperience({ channels }: { channels: Channel[] }) {
             <em>certainty.</em>
           </h2>
           <p>
-            NullCS is an ongoing research project. Testing checks both missed
-            cases and legitimate players who receive high scores. The newest
-            model is still being tested and is not yet in the download.
+            Beta 5 includes the retrained models. We rebuilt 895 replays and
+            tested on 860 matches with enough evidence. Each match was held
+            out while we trained the models that scored it.
           </p>
         </div>
         <div className="benchmark-strip">
@@ -450,8 +450,10 @@ export function CinematicExperience({ channels }: { channels: Channel[] }) {
           <div>
             <h3>See what has been tested.</h3>
             <p>
-              GitHub explains how the models work, how they are tested, and
-              where they make mistakes. The results include the limitations.
+              At a review score of 50, the models missed 197 of 992 positive
+              labels. In 80 of 567 matches with no eligible positive labels,
+              at least one player reached 50. These internal results depend
+              on the dataset labels. Review the replay before drawing conclusions.
             </p>
           </div>
           <a className="text-link" href={`${githubUrl}/blob/main/RESULTS.md`} target="_blank" rel="noreferrer">

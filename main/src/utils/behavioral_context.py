@@ -6,9 +6,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from .feature_contract import LONG_RANGE_METRES, has_long_range_evidence
 from .project_paths import DEMOS_ROOT
 
-LONG_RANGE_DIST = 1500.0
 LAPLACE_ALPHA = 1.0
 
 
@@ -47,13 +47,15 @@ def _normalized_entropy(counts: pd.Series) -> float:
     return _clamp01(entropy / math.log(len(probs)))
 
 
-def _percentile_series(series: pd.Series, *, ascending: bool = True) -> pd.Series:
+def _percentile_series(series: pd.Series, *, ascending: bool = True, midpoint: bool = False) -> pd.Series:
     vals = pd.to_numeric(series, errors="coerce")
     out = pd.Series(np.nan, index=series.index, dtype=float)
     mask = vals.notna()
     if mask.sum() == 0:
         return out
     out.loc[mask] = vals.loc[mask].rank(method="average", pct=True, ascending=ascending).astype(float)
+    if midpoint:
+        out -= 0.5 / mask.sum()
     return out
 
 
@@ -97,12 +99,14 @@ def _kill_summary(eng: pd.DataFrame) -> pd.DataFrame:
     work["attacker_steamid"] = work["attacker_steamid"].astype(str).str.strip()
     work["victim_steamid"] = work["victim_steamid"].astype(str).str.strip()
     work["weapon_family"] = _series_or_default(work, "weapon", "").map(_weapon_family)
-    work["rt_ticks"] = pd.to_numeric(work.get("rt_ticks"), errors="coerce")
-    work["distance"] = pd.to_numeric(work.get("distance"), errors="coerce")
+    for col in ("rt_ticks", "distance"):
+        values = pd.to_numeric(_series_or_default(work, col, np.nan), errors="coerce")
+        work[col] = values.where(np.isfinite(values))
     work["headshot"] = _series_or_default(work, "headshot", False).fillna(False).astype(bool)
     work["is_prefire"] = _series_or_default(work, "is_prefire", False).fillna(False).astype(bool)
     work["is_thrusmoke"] = _series_or_default(work, "is_thrusmoke", False).fillna(False).astype(bool)
-    work["is_long_range_fast_rt_4"] = _series_or_default(work, "is_long_range_fast_rt_4", False).fillna(False).astype(bool)
+    # The raw kill table records metres and may omit the derived timing flag.
+    work["is_long_range_fast_rt_4"] = (work["distance"].ge(LONG_RANGE_METRES) & work["rt_ticks"].le(4)).fillna(False)
     work["is_micropeek_4"] = _series_or_default(work, "is_micropeek_4", False).fillna(False).astype(bool)
     work["round_num"] = pd.to_numeric(work.get("round_num"), errors="coerce")
 
@@ -123,7 +127,8 @@ def _kill_summary(eng: pd.DataFrame) -> pd.DataFrame:
         victim_counts = g["victim_steamid"].value_counts()
         signal_mask = g["is_prefire"] | g["is_thrusmoke"] | g["is_long_range_fast_rt_4"] | g["is_micropeek_4"]
         signal_round_counts = g.loc[signal_mask, "round_num"].dropna().astype(int).value_counts()
-        long_range_mask = g["distance"].fillna(-1) >= LONG_RANGE_DIST
+        long_range_mask = g["distance"].ge(LONG_RANGE_METRES).fillna(False)
+        n_long_timed = int((long_range_mask & g["rt_ticks"].notna()).sum())
 
         rounds_with_kills = int(round_counts.shape[0])
         top_round_share = float(round_counts.max() / n_kills) if n_kills else 0.0
@@ -153,7 +158,8 @@ def _kill_summary(eng: pd.DataFrame) -> pd.DataFrame:
             "thrusmoke_kill_rate": _laplace(float(g["is_thrusmoke"].sum()), float(n_kills)),
             "micropeek_4_rate": _laplace(float(g["is_micropeek_4"].sum()), float(n_kills)),
             "long_range_kill_share": _laplace(float(long_range_mask.sum()), float(n_kills)),
-            "long_range_fast_rt_rate_4": _laplace(float(g["is_long_range_fast_rt_4"].sum()), float(max(1, int(long_range_mask.sum())))),
+            "long_range_kills_with_rt": n_long_timed,
+            "long_range_fast_rt_rate_4": _laplace(g["is_long_range_fast_rt_4"].sum(), n_long_timed) if n_long_timed else np.nan,
             "fast_rt_rate": _laplace(float((g["rt_ticks"] <= 8).fillna(False).sum()), float(max(1, rt_n))),
             "rt_median": _safe_float(rt.median(), 0.0),
             "rt_p10": _safe_float(rt.quantile(0.10), 0.0) if rt_n else 0.0,
@@ -172,9 +178,15 @@ def _encounter_summary(enc: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame()
 
     work = enc.copy()
+    visibility = pd.to_numeric(_series_or_default(work, "visible_ratio", np.nan), errors="coerce")
+    work["visible_ratio"] = visibility.where(visibility.between(0, 1))
+    # Unversioned CS2CD and raw-upload tables stored 1.0 for every window.
+    # Keep genuine line-of-sight ratios from older map-based demos.
+    if "encounter_version" not in work:
+        placeholder = work.groupby("demo_id")["visible_ratio"].transform("min").eq(1.0)
+        work.loc[placeholder, "visible_ratio"] = np.nan
     work["attacker_steamid"] = work["attacker_steamid"].astype(str).str.strip()
     for col in [
-        "visible_ratio",
         "time_to_first_shot",
         "time_to_first_damage",
         "aim_error_at_first_visible",
@@ -203,9 +215,13 @@ def _encounter_summary(enc: pd.DataFrame) -> pd.DataFrame:
     rows: list[dict[str, object]] = []
     for (demo_id, steamid), g in work.groupby(["demo_id", "attacker_steamid"], sort=False):
         enc_n = int(len(g))
-        visible_ratio = pd.to_numeric(g.get("visible_ratio"), errors="coerce").dropna()
-        aim_err_min = pd.to_numeric(g.get("aim_error_min"), errors="coerce").dropna()
-        aim_acq = pd.to_numeric(g.get("aim_acquire_time"), errors="coerce").dropna()
+        visible_ratio = g["visible_ratio"]
+        measured_n = int(visible_ratio.count())
+        low_vis = visible_ratio.le(0.65).fillna(False)
+        low_n = int(low_vis.sum())
+        ended_in_kill = _series_or_default(g, "ended_in_kill_within_y", False).fillna(False).astype(bool)
+        aim_err_min = _series_or_default(g, "aim_error_min", np.nan).dropna()
+        aim_acq = _series_or_default(g, "aim_acquire_time", np.nan).dropna()
         collapse_rate = pd.to_numeric(_series_or_default(g, "aim_error_collapse_rate", np.nan), errors="coerce")
         collapse_ratio = pd.to_numeric(_series_or_default(g, "aim_error_collapse_ratio", np.nan), errors="coerce")
         post_lock_std = pd.to_numeric(_series_or_default(g, "post_acquire_error_std", np.nan), errors="coerce")
@@ -220,17 +236,17 @@ def _encounter_summary(enc: pd.DataFrame) -> pd.DataFrame:
         rel_speed = pd.to_numeric(_series_or_default(g, "relative_speed_mean", np.nan), errors="coerce").fillna(0.0)
         att_speed = pd.to_numeric(_series_or_default(g, "attacker_speed_mean", np.nan), errors="coerce").fillna(0.0)
         vic_speed = pd.to_numeric(_series_or_default(g, "victim_speed_mean", np.nan), errors="coerce").fillna(0.0)
-        hard_mask = (distance_mean >= 900.0) | (rel_speed >= 6.0) | (att_speed >= 4.0) | (vic_speed >= 4.0) | ((pd.to_numeric(g.get("visible_ratio"), errors="coerce") <= 0.75).fillna(False))
+        hard_mask = (distance_mean >= 900.0) | (rel_speed >= 6.0) | (att_speed >= 4.0) | (vic_speed >= 4.0) | visible_ratio.le(0.75).fillna(False)
         easy_mask = ~hard_mask
         rows.append({
             "demo_id": str(demo_id),
             "attacker_steamid": str(steamid),
             "enc_n": enc_n,
-            "low_visibility_encounter_rate": _laplace(float((pd.to_numeric(g.get("visible_ratio"), errors="coerce") <= 0.65).fillna(False).sum()), float(enc_n)),
-            "low_visibility_kill_end_rate": _laplace(float(((pd.to_numeric(g.get("visible_ratio"), errors="coerce") <= 0.65).fillna(False) & g.get("ended_in_kill_within_y", pd.Series(False, index=g.index)).fillna(False).astype(bool)).sum()), float(max(1, (pd.to_numeric(g.get("visible_ratio"), errors="coerce") <= 0.65).fillna(False).sum()))),
+            "low_visibility_encounter_rate": _laplace(low_n, measured_n) if measured_n else np.nan,
+            "low_visibility_kill_end_rate": _laplace((low_vis & ended_in_kill).sum(), low_n) if low_n else np.nan,
             "shot_before_acquire_rate": _laplace(float(g.get("shot_before_aim_acquire", pd.Series(False, index=g.index)).fillna(False).astype(bool).sum()), float(enc_n)),
-            "enc_kill_end_rate": _laplace(float(g.get("ended_in_kill_within_y", pd.Series(False, index=g.index)).fillna(False).astype(bool).sum()), float(enc_n)),
-            "visible_ratio_median": _safe_float(visible_ratio.median(), 0.0),
+            "enc_kill_end_rate": _laplace(ended_in_kill.sum(), enc_n),
+            "visible_ratio_median": float(visible_ratio.median()) if measured_n else np.nan,
             "aim_error_min_median": _safe_float(aim_err_min.median(), 0.0),
             "aim_acquire_time_median": _safe_float(aim_acq.median(), 0.0),
             "aim_error_collapse_rate_high": _laplace(float((collapse_rate >= 0.5).fillna(False).sum()), float(enc_n)),
@@ -248,7 +264,7 @@ def _encounter_summary(enc: pd.DataFrame) -> pd.DataFrame:
             "hard_low_noise_rate": _laplace(float((hard_mask & (post_lock_std <= 0.35)).sum()), float(max(1, int(hard_mask.sum())))),
             "hard_finish_rate": _laplace(float((hard_mask & _series_or_default(g, "ended_in_kill_within_y", False).fillna(False).astype(bool)).sum()), float(max(1, int(hard_mask.sum())))),
             "easy_low_error_rate": _laplace(float((easy_mask & (aim_err_min <= 0.9)).sum()), float(max(1, int(easy_mask.sum())))),
-            "encounter_distance_mean": _safe_float(pd.to_numeric(g.get("distance_mean"), errors="coerce").mean(), 0.0),
+            "encounter_distance_mean": _safe_float(distance_mean.mean(), 0.0),
         })
     return pd.DataFrame(rows)
 
@@ -270,7 +286,7 @@ def build_demo_player_summary(eng: pd.DataFrame, enc: pd.DataFrame | None = None
     summary["thrusmoke_pct"] = summary.groupby("demo_id")["thrusmoke_kill_rate"].transform(lambda s: _percentile_series(s, ascending=True))
     summary["micropeek_pct"] = summary.groupby("demo_id")["micropeek_4_rate"].transform(lambda s: _percentile_series(s, ascending=True))
     summary["fast_rt_pct"] = summary.groupby("demo_id")["fast_rt_rate"].transform(lambda s: _percentile_series(s, ascending=True))
-    summary["long_fast_rt_pct"] = summary.groupby("demo_id")["long_range_fast_rt_rate_4"].transform(lambda s: _percentile_series(s, ascending=True))
+    summary["long_fast_rt_pct"] = summary.groupby("demo_id")["long_range_fast_rt_rate_4"].transform(lambda s: _percentile_series(s, midpoint=True))
     summary["rt_median_pct"] = summary.groupby("demo_id")["rt_median"].transform(lambda s: _percentile_series(s, ascending=False))
     summary["round_concentration_pct"] = summary.groupby("demo_id")["top_round_kill_share"].transform(lambda s: _percentile_series(s, ascending=True))
     summary["signal_concentration_pct"] = summary.groupby("demo_id")["top_signal_round_share"].transform(lambda s: _percentile_series(s, ascending=True))
@@ -279,7 +295,7 @@ def build_demo_player_summary(eng: pd.DataFrame, enc: pd.DataFrame | None = None
     summary["weapon_spread_pct"] = summary.groupby("demo_id")["weapon_entropy"].transform(lambda s: _percentile_series(s, ascending=True))
 
     if "low_visibility_encounter_rate" in summary.columns:
-        summary["low_visibility_pct"] = summary.groupby("demo_id")["low_visibility_encounter_rate"].transform(lambda s: _percentile_series(s, ascending=True))
+        summary["low_visibility_pct"] = summary.groupby("demo_id")["low_visibility_encounter_rate"].transform(lambda s: _percentile_series(s, midpoint=True))
         summary["shot_before_acquire_pct"] = summary.groupby("demo_id")["shot_before_acquire_rate"].transform(lambda s: _percentile_series(s, ascending=True))
         summary["aim_error_min_pct"] = summary.groupby("demo_id")["aim_error_min_median"].transform(lambda s: _percentile_series(s, ascending=False))
         summary["aim_acquire_pct"] = summary.groupby("demo_id")["aim_acquire_time_median"].transform(lambda s: _percentile_series(s, ascending=False))
@@ -335,9 +351,9 @@ def build_demo_player_summary(eng: pd.DataFrame, enc: pd.DataFrame | None = None
         summary["aim_process_global_range"] = 0.0
         summary["difficulty_precision_range"] = 0.0
 
-    summary["low_vis_precision_retention"] = summary.apply(
-        lambda row: min(1.5, max(0.0, _safe_ratio(row.get("low_visibility_kill_end_rate"), row.get("enc_kill_end_rate"), 0.0))),
-        axis=1,
+    summary["low_vis_precision_retention"] = (
+        (summary["low_visibility_kill_end_rate"] / summary["enc_kill_end_rate"].replace(0, np.nan)).clip(0.0, 1.5)
+        if "low_visibility_kill_end_rate" in summary else np.nan
     )
     summary["timing_selectivity"] = summary.apply(
         lambda row: _clamp01(
@@ -367,7 +383,7 @@ def build_demo_player_summary(eng: pd.DataFrame, enc: pd.DataFrame | None = None
     summary["process_contradiction_range"] = summary.groupby("demo_id")["process_contradiction_score"].transform(
         lambda s: float(s.max() - s.min()) if s.notna().any() else 0.0
     )
-    summary["low_vis_precision_pct"] = summary.groupby("demo_id")["low_vis_precision_retention"].transform(lambda s: _percentile_series(s, ascending=True))
+    summary["low_vis_precision_pct"] = summary.groupby("demo_id")["low_vis_precision_retention"].transform(lambda s: _percentile_series(s, midpoint=True))
     summary["timing_selectivity_pct"] = summary.groupby("demo_id")["timing_selectivity"].transform(lambda s: _percentile_series(s, ascending=True))
 
     summary = summary.replace([np.inf, -np.inf], np.nan)
@@ -377,14 +393,6 @@ def build_demo_player_summary(eng: pd.DataFrame, enc: pd.DataFrame | None = None
 def _mean_non_null(*values: float | None) -> float:
     vals = [float(v) for v in values if v is not None and not pd.isna(v)]
     return float(sum(vals) / len(vals)) if vals else 0.0
-
-
-def _safe_ratio(numerator: float | int | None, denominator: float | int | None, default: float = 0.0) -> float:
-    num = _safe_float(numerator, None)
-    den = _safe_float(denominator, None)
-    if num is None or den is None or den <= 0:
-        return default
-    return float(num / den)
 
 
 def _display_count(value: float | int | None) -> str:
@@ -440,7 +448,8 @@ def interpretation_from_summary(summary_row: pd.Series | dict, *, risk: float | 
     ci_high = _safe_float(ci_high if ci_high is not None else row.get("ci_high"), None)
     ci_width = max(0.0, (ci_high - ci_low)) if ci_low is not None and ci_high is not None else max(0.0, 0.28 - confidence * 0.18)
 
-    mechanics = _mean_non_null(row.get("headshot_pct"), row.get("long_fast_rt_pct"), row.get("aim_error_min_pct"), row.get("aim_acquire_pct"))
+    long_fast = row.get("long_fast_rt_pct") if has_long_range_evidence(row) else None
+    mechanics = _mean_non_null(row.get("headshot_pct"), long_fast, row.get("aim_error_min_pct"), row.get("aim_acquire_pct"))
     timing = _mean_non_null(row.get("prefire_pct"), row.get("fast_rt_pct"), row.get("micropeek_pct"), row.get("shot_before_acquire_pct"), row.get("rt_median_pct"))
     occlusion = _mean_non_null(row.get("thrusmoke_pct"), row.get("low_visibility_pct"))
     decision = _mean_non_null(row.get("kill_density_pct"), 1.0 - _safe_float(row.get("top_victim_share"), 0.0), row.get("weapon_spread_pct"))
@@ -465,7 +474,8 @@ def interpretation_from_summary(summary_row: pd.Series | dict, *, risk: float | 
 
     round_breadth = _clamp01((_safe_float(row.get("round_kill_entropy"), 0.0) * 0.7) + ((1.0 - _safe_float(row.get("top_round_kill_share"), 0.0)) * 0.3))
     weapon_breadth = _clamp01((_safe_float(row.get("weapon_entropy"), 0.0) * 0.7) + ((1.0 - _safe_float(row.get("dominant_weapon_share"), 0.0)) * 0.3))
-    visibility_breadth = _clamp01(1.0 - max(0.0, occlusion - 0.5) * 0.9)
+    has_visibility = pd.notna(row.get("low_visibility_pct"))
+    visibility_breadth = _clamp01(1.0 - max(0.0, occlusion - 0.5) * 0.9) if has_visibility else None
     engagement_breadth = _clamp01(1.0 - max(0.0, _safe_float(row.get("top_signal_round_share"), 0.0) - 0.33) * 1.1)
     stability = _clamp01((_mean_non_null(round_breadth, weapon_breadth, visibility_breadth, engagement_breadth) * 0.72) + (confidence * 0.28))
 
@@ -516,7 +526,7 @@ def interpretation_from_summary(summary_row: pd.Series | dict, *, risk: float | 
     components = [
         {"key": "mechanics", "label": "Mechanics", "share": max(0.05, mechanics), "summary": "Driven by mechanical conversion, aim acquisition, and finishing quality."},
         {"key": "information_timing", "label": "Information / timing", "share": max(0.05, timing), "summary": "Driven by prefire, micropeek, and fast timing patterns."},
-        {"key": "occlusion", "label": "Occlusion", "share": max(0.05, occlusion), "summary": "Driven by low-visibility and smoke-adjacent engagements."},
+        {"key": "occlusion", "label": "Occlusion", "share": max(0.05, occlusion), "summary": "Based on smoke events and any available visibility measurements."},
         {"key": "decision_discipline", "label": "Decision discipline", "share": max(0.05, decision), "summary": "Driven by engagement shaping, victim spread, and general kill structure."},
         {"key": "concentration", "label": "Stability / concentration", "share": max(0.05, 1.0 - stability), "summary": "Captures whether the signal is broad or concentrated."},
     ]
@@ -526,11 +536,11 @@ def interpretation_from_summary(summary_row: pd.Series | dict, *, risk: float | 
 
     remaining_signal = "yes" if blatant_override or context_fit <= 0.42 else "mixed" if context_fit <= 0.62 else "uncertain"
     if blatant_override:
-        review_title = "Review target acquisition and pre-visibility alignment"
+        review_title = "Review target acquisition and initial alignment"
     elif contradiction_override >= 0.58:
         review_title = "Review pre-acquire shots and snap corrections"
     elif occlusion >= max(mechanics, timing):
-        review_title = "Compare POV in low-visibility engagements"
+        review_title = "Review smoke events and sightlines from the player's POV"
     elif timing >= mechanics:
         review_title = "Review timing around first-contact fights"
     else:
@@ -548,14 +558,14 @@ def interpretation_from_summary(summary_row: pd.Series | dict, *, risk: float | 
         {"key": "rank", "label": "Lobby standing", "display_value": (f"#{rank}/{total_players}" if rank is not None and total_players else "--"), "value": (None if rank is None or not total_players else float(rank) / float(total_players)), "summary": "This is a match-relative position, not a global claim."},
         {"key": "lobby_percentile", "label": "Lobby percentile", "display_value": _display_pct(lobby_percentile), "value": round(lobby_percentile, 4), "summary": "Higher means the player sits closer to the top of this match-relative ranking."},
         {"key": "kills", "label": "Kills in sample", "display_value": _display_count(row.get("n_kills")), "value": _safe_float(row.get("n_kills"), None), "summary": "The number of labeled kill rows available for this player in the current match."},
-        {"key": "encounters", "label": "Encounters in sample", "display_value": _display_count(row.get("enc_n")), "value": _safe_float(row.get("enc_n"), None), "summary": "Broader encounter volume used to pressure-test selectivity and visibility-driven behavior."},
+        {"key": "encounters", "label": "Encounters in sample", "display_value": _display_count(row.get("enc_n")), "value": _safe_float(row.get("enc_n"), None), "summary": "Broader sample of encounters used to assess selectivity."},
         {"key": "rounds", "label": "Rounds with kills", "display_value": _display_count(row.get("rounds_with_kills")), "value": _safe_float(row.get("rounds_with_kills"), None), "summary": "How many rounds actually contribute to the player’s kill-based profile."},
-        {"key": "rt_support", "label": "RT-supported kills", "display_value": _display_count(row.get("rt_n")), "value": _safe_float(row.get("rt_n"), None), "summary": "Kill events with usable visibility-to-shot timing support."},
+        {"key": "rt_support", "label": "RT-supported kills", "display_value": _display_count(row.get("rt_n")), "value": _safe_float(row.get("rt_n"), None), "summary": "Kill events with usable contact-to-shot timing support."},
     ]
     relative_markers = [
         {"key": "prefire_pct", "label": "Prefire percentile", "display_value": _display_pct(row.get("prefire_pct")), "value": round(_clamp01(row.get("prefire_pct")), 4), "summary": "How extreme the player's prefire rate is relative to the current lobby."},
-        {"key": "rt_median_pct", "label": "Timing percentile", "display_value": _display_pct(row.get("rt_median_pct")), "value": round(_clamp01(row.get("rt_median_pct")), 4), "summary": "Where the player's median visibility-to-shot timing sits inside this match."},
-        {"key": "thrusmoke_pct", "label": "Occlusion percentile", "display_value": _display_pct(row.get("thrusmoke_pct")), "value": round(_clamp01(row.get("thrusmoke_pct")), 4), "summary": "How strongly smoke or low-visibility outcomes separate from the lobby."},
+        {"key": "rt_median_pct", "label": "Timing percentile", "display_value": _display_pct(row.get("rt_median_pct")), "value": round(_clamp01(row.get("rt_median_pct")), 4), "summary": "Where the player's median contact-to-shot timing sits inside this match."},
+        {"key": "thrusmoke_pct", "label": "Occlusion percentile", "display_value": _display_pct(row.get("thrusmoke_pct")), "value": round(_clamp01(row.get("thrusmoke_pct")), 4), "summary": "How the through-smoke kill rate compares with this lobby."},
         {"key": "headshot_pct", "label": "Mechanical percentile", "display_value": _display_pct(row.get("headshot_pct")), "value": round(_clamp01(row.get("headshot_pct")), 4), "summary": "A match-relative proxy for mechanical conversion."},
         {"key": "process_contradiction_pct", "label": "Process contradiction", "display_value": _display_pct(row.get("process_contradiction_pct")), "value": round(_clamp01(row.get("process_contradiction_pct")), 4), "summary": "How strongly the encounter process departs from ordinary human degradation in this lobby."},
         {"key": "aim_process_global_pct", "label": "Global aim-process anomaly", "display_value": _display_pct(global_process_percentile), "value": round(global_process_percentile, 4), "summary": "How strongly the player's aim-process shape departs from ordinary encounter behavior, beyond this single lobby ordering."},
@@ -567,7 +577,7 @@ def interpretation_from_summary(summary_row: pd.Series | dict, *, risk: float | 
     return {
         "archetype": {"label": archetype_label, "summary": archetype_summary},
         "behavior_profile": {
-            "headline": "Process-level contradictions persist across the match and are not adequately explained by ordinary performance context." if blatant_override else "Broad process abnormalities persist across the match, including pre-acquire and low-visibility conversion patterns." if contradiction_override >= 0.58 else "Stands out mostly through timing and low-visibility sequencing, not pure mechanics." if timing >= max(mechanics, occlusion) else "High mechanical separation, but the review should focus on whether the process degrades like a human under pressure." if mechanics >= max(timing, occlusion) else "Narrow anomaly concentrated in a specific fight shape rather than broad dominance.",
+            "headline": "Process-level contradictions persist across the match and are not adequately explained by ordinary performance context." if blatant_override else "Broad process abnormalities persist across the match, including timing around target acquisition." if contradiction_override >= 0.58 else "Stands out mostly through timing around first contact." if timing >= max(mechanics, occlusion) else "High mechanical separation, but the review should focus on whether the process degrades like a human under pressure." if mechanics >= max(timing, occlusion) else "Narrow anomaly concentrated in a specific fight shape rather than broad dominance.",
             "summary": archetype_summary if contradiction_override < 0.58 and not blatant_override else "The standout is not just strong output. The encounter process itself remains unusually clean in contexts where human play should degrade.",
         },
         "match_profile": {
@@ -609,7 +619,7 @@ def interpretation_from_summary(summary_row: pd.Series | dict, *, risk: float | 
                 {"key": "rounds", "label": "Across rounds", "value": round(round_breadth, 4), "summary": "Breadth across the match rather than only a few standout rounds."},
                 {"key": "halves", "label": "Across halves", "value": None, "summary": "Half split is unavailable until side-tagged encounter aggregation is regenerated."},
                 {"key": "weapons", "label": "Across weapons", "value": round(weapon_breadth, 4), "summary": "Higher values mean the signal is less weapon-specific."},
-                {"key": "visibility", "label": "Across visibility states", "value": round(visibility_breadth, 4), "summary": "Higher values mean the profile is not isolated to smoke or low-visibility moments."},
+                {"key": "visibility", "label": "Across visibility states", "value": round(visibility_breadth, 4) if has_visibility else None, "summary": "Breadth across measured visibility states." if has_visibility else "Line of sight was unavailable for these encounters."},
                 {"key": "engagements", "label": "Across engagement types", "value": round(engagement_breadth, 4), "summary": "Higher values mean the anomaly is not just one selective fight pattern."},
             ],
         },
@@ -636,7 +646,9 @@ def build_demo_interpretations(ranked_rows: pd.DataFrame, eng: pd.DataFrame, enc
         return {}
     ranked = ranked_rows.copy()
     ranked["attacker_steamid"] = ranked["attacker_steamid"].astype(str).str.strip()
-    merged = ranked.merge(summary, on=["demo_id", "attacker_steamid"], how="left")
+    # Keep computed evidence under its original name when a ranked row also
+    # carries historical model inputs with identical names.
+    merged = ranked.merge(summary, on=["demo_id", "attacker_steamid"], how="left", suffixes=("_ranked", ""))
     total_players = int(len(merged))
     out: dict[str, dict] = {}
     for rank_idx, (_, row) in enumerate(merged.iterrows(), start=1):

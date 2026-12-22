@@ -6,18 +6,16 @@ evidence to explain why a score moved.
 
 ## 1. Data
 
-Two sources feed the current artifacts:
-
-- parsed CS2 demos from the original player-level pipeline (demoparser/AWPy based);
-- the CS2CD benchmark set, split into matches with and without a known cheater.
+Beta 5 uses 795 CS2CD matches and 100 professional replays. The rebuild
+preserved all 6,973 player-match identities and labels across the two sources.
 
 Verified sizes:
 
 | Item | Value |
 | --- | ---: |
-| Demos in the window-model data | 894 |
-| Engagement windows | 281,792 |
-| Demos in player evaluation (after the 8-player filter) | 860 |
+| Demos with usable encounter windows | 894 |
+| Engagement windows | 173,072 |
+| Demos in player evaluation (after eligibility filters) | 860 |
 | Player rows | 6,886 (992 positive / 5,894 negative) |
 
 Labels are used to measure the research pipeline. They are not proof that every
@@ -38,11 +36,11 @@ builder cannot establish line of sight or the moment a player saw the target.
 `front_cone_fraction` measures how much of the window meets the cone condition.
 Spotted-state telemetry in a temporal channel does not establish individual sight.
 
-Two names remain for compatibility with downstream code. In CS2CD,
-`aim_error_at_first_visible` means aim error at cone entry and `visible_ratio`
-is a constant 1.0. The low-visibility subset is empty, so the fallback
-`enn_low_vis_mean` equals `enn_score_mean` on all 6,973 frozen rows.
-The number of distinct means provides no evidence of occlusion sensing.
+Beta 5 combines overlapping hit and kill windows for a given attacker,
+target and round. Damage totals use reported HP including overkill. Older
+patches without a bullet stream use firearm-only player_hurt events.
+An ambiguous match leaves the HP total unknown. No line-of-sight measurement
+was available. See [the audit](docs/DeepSeekValidation.md) for the rules.
 
 ## 3. Window model
 
@@ -52,8 +50,10 @@ Per-player summaries of its predictions feed the ranking model.
 
 New NN fold fits reserve a separate group of training demos for early stopping.
 The preprocessor and weights use the fit subset. Only the chosen epoch is scored
-on the held-out demos. The December timing pilot exercised one epoch of one fold.
-The historical NN selected epochs on its reported validation demos.
+on the held-out demos. For beta 5 we retrained the network and its preprocessing
+within each outer and inner partition. Training rows use cross-fitted
+predictions. Held-out rows use a model refit on that partition's training
+matches. The final network trained for seven epochs.
 
 ## 4. Player features
 
@@ -67,22 +67,16 @@ writes exclusions and counts to `eligibility.json` and its run manifest.
 Kill event distances are in metres. Encounter coordinate distances use game
 units. New aggregation converts the long-range cutoff of 1,500 units to
 38.1 metres at 0.0254 metres per unit. The model training manifest records
-the cutoff through its aggregation summary. Older models without that field,
-including the pinned model, keep the old numeric cutoff of 1,500 metres.
-Their long-range rates cannot support interpretation as actual long-range
-behaviour. Changing that input requires a matched feature rebuild and refit.
-
-The historical parquet is frozen by SHA-256. Its embedded encounter summaries
-differ from the separate NN export and two side features are constant.
-The producing revision is unknown. Shared aggregation and persisted shrinkage
-reduce future differences but cannot reproduce that history. See [the release validation notes](DESKTOP_RELEASE.md).
+the cutoff through its aggregation summary. The previous cutoff treated the distance as
+1,500 metres. Long-range rates now use timed opportunities. Without one,
+there is no percentile or reason. Ties get midpoint ranks.
 
 ## 5. Ranking and calibration
 
 The benchmark holds out one of five demo groups at a time. Within each outer
 training set, three grouped folds compare 72 XGBoost configurations by mean
 average precision. Each fit derives its class weight from its own labels.
-The winning configuration is refit on the outer training demos. An isotonic
+The winning configuration is refit on the outer training demos. A sigmoid
 calibrator learns from the winner's inner out-of-fold predictions and labels.
 Both predict the outer test demos without using their labels for fitting.
 
@@ -91,7 +85,7 @@ Within-demo rank uses descending raw score, then risk and stable input order.
 Thresholds, maximum demo score, top-k risk means and clean-demo false positives
 use cross-fitted risk, including the 0.85 multiplier for fewer than eight RT
 observations. The deployed review list sorts by risk from the saved calibrator.
-Its ordering may differ, especially on isotonic plateaus. Research top-1 is
+Its ordering may differ, when evidence is limited. Research top-1 is
 a ranking diagnostic and does not measure the exact desktop ordering.
 
 ## 6. Uncertainty and limits
@@ -102,12 +96,11 @@ strata of 0, 1, 2, 3-5, 6-10 and more than 10 positives, preserving each
 stratum size. Take the 5th and 95th percentiles. Resampling predictions
 holds the fitted models fixed.
 
-These estimates describe the XGBoost stage conditional on the frozen table.
-Historical window scores and preprocessing were not rebuilt inside outer
-folds. The split cannot test future drift or establish full pipeline accuracy.
-The shipped feature list retains lobby size and kills per player for
-compatibility. RESULTS.md compares a separate evaluation without those two
-columns. Other features can still encode lobby composition.
+The folds include training-only shrinkage references and refitted encounter
+models. The labels can be wrong and players can appear in several matches.
+The results cannot predict future drift. The current contract retains lobby
+size and kills per player, which can reflect the mix of matches. See
+[results](RESULTS.md) for the historical comparison without these features.
 
 ## 7. How to read a score
 

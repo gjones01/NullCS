@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+import hashlib
 import json
 import math
 from time import perf_counter
@@ -20,6 +21,10 @@ from torch.utils.data import DataLoader, TensorDataset
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.utils.feature_contract import artifact_digest, encounter_version
 
 
 def _load_local_module(module_name: str, relative_parts: tuple[str, ...]):
@@ -65,6 +70,7 @@ temporal_channel_columns = encounter_nn_mod.temporal_channel_columns
 
 
 RANDOM_STATE = 42
+NN_DEFAULTS = dict(epochs=18, batch_size=2048, lr=1e-3, weight_decay=1e-4, patience=4)
 
 
 def parse_args() -> argparse.Namespace:
@@ -72,12 +78,12 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--train-data", default=None, help="Training data mode: local, cs2cd, or merged.")
     ap.add_argument("--model-type", default="temporal_cnn", choices=["mlp", "temporal_cnn"])
     ap.add_argument("--seq-len", type=int, default=32)
-    ap.add_argument("--epochs", type=int, default=18)
+    ap.add_argument("--epochs", type=int, default=NN_DEFAULTS["epochs"])
     ap.add_argument("--pilot-summary", type=Path, help="Time the first outer fold only and write a diagnostic JSON.")
-    ap.add_argument("--batch-size", type=int, default=2048)
-    ap.add_argument("--lr", type=float, default=1e-3)
-    ap.add_argument("--weight-decay", type=float, default=1e-4)
-    ap.add_argument("--patience", type=int, default=4)
+    ap.add_argument("--batch-size", type=int, default=NN_DEFAULTS["batch_size"])
+    ap.add_argument("--lr", type=float, default=NN_DEFAULTS["lr"])
+    ap.add_argument("--weight-decay", type=float, default=NN_DEFAULTS["weight_decay"])
+    ap.add_argument("--patience", type=int, default=NN_DEFAULTS["patience"])
     ap.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
     ap.add_argument("--max-demos", type=int, default=None, help="Optional cap for quick smoke tests.")
     ap.add_argument("--rebuild-temporal-cache", action="store_true", help="Force rebuild of cached temporal tensors.")
@@ -157,8 +163,34 @@ def _load_labeled_encounters(train_mode: str, max_demos: int | None = None) -> p
     return df
 
 
+def _window_digest(df: pd.DataFrame) -> str:
+    # A burst can change its victim or endpoints without changing row count,
+    # demo or attacker. Such rows must never reuse a stale sequence tensor.
+    columns = [c for c in ("demo_id", "round_num", "attacker_steamid", "victim_steamid",
+                           "start_tick", "end_tick", "encounter_id", "encounter_version") if c in df]
+    return hashlib.sha256(pd.util.hash_pandas_object(df[columns], index=False).values.tobytes()).hexdigest()
+
+
+def _inputs_digest(df, columns, raw) -> str:
+    """Include labels, NN inputs, window ordering and conditional aggregate inputs."""
+    stamp = hashlib.sha256(_window_digest(df).encode())
+    names = ["label", "distance_mean", "relative_speed_mean", "visible_ratio", "ended_in_kill_within_y"]
+    if raw is None:
+        names += list(columns)
+    stamp.update(json.dumps(list(columns)).encode())
+    stamp.update(pd.util.hash_pandas_object(df[list(dict.fromkeys(names))], index=False).to_numpy().tobytes())
+    if raw is not None:
+        stamp.update(np.ascontiguousarray(raw))
+    return stamp.hexdigest()
+
+
 def _make_loader(x: np.ndarray, y: np.ndarray, batch_size: int, shuffle: bool) -> DataLoader:
     ds = TensorDataset(torch.from_numpy(x), torch.from_numpy(y.astype(np.float32)))
+    if batch_size < 2:
+        raise ValueError("Encounter training needs a batch size of at least 2")
+    # BatchNorm1d in the MLP cannot train on a last batch of one.
+    while batch_size < len(ds) and len(ds) % batch_size == 1:
+        batch_size += 1
     return DataLoader(ds, batch_size=batch_size, shuffle=shuffle, drop_last=False)
 
 
@@ -186,11 +218,14 @@ def _load_temporal_cache(df: pd.DataFrame, train_mode: str, seq_len: int, channe
             return None
         if int(manifest.get("rows", -1)) != int(len(df)):
             return None
+        if manifest.get("windows_sha256") != _window_digest(df):
+            return None
         if manifest.get("demo_ids") != expected_demo_ids:
             return None
         if manifest.get("attacker_steamids") != expected_attackers:
             return None
-        arr = np.load(cache_path)["temporal"]
+        with np.load(cache_path, allow_pickle=False) as cache:
+            arr = cache["temporal"]
         if arr.shape != (len(df), len(channel_cols), seq_len):
             return None
         print(f"[INFO] loaded temporal cache: {cache_path}")
@@ -202,11 +237,13 @@ def _load_temporal_cache(df: pd.DataFrame, train_mode: str, seq_len: int, channe
 
 def _save_temporal_cache(df: pd.DataFrame, train_mode: str, seq_len: int, channel_cols: list[str], arr: np.ndarray) -> None:
     cache_path, manifest_path = _temporal_cache_paths(train_mode, seq_len)
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(cache_path, temporal=np.asarray(arr, dtype=np.float32))
     manifest = {
         "train_mode": train_mode,
         "seq_len": int(seq_len),
         "channel_cols": list(channel_cols),
+        "windows_sha256": _window_digest(df),
         "rows": int(len(df)),
         "demo_ids": df["demo_id"].astype(str).tolist(),
         "attacker_steamids": df["attacker_steamid"].astype(str).tolist(),
@@ -285,12 +322,16 @@ def _fit_fold(
     groups = train_df["demo_id"].to_numpy()
     if set(groups).intersection(val_df["demo_id"]):
         raise ValueError("Outer evaluation demos overlap training")
+    if len(set(groups)) < 2:
+        raise ValueError("Early stopping requires at least two training demos")
     splits = GroupKFold(n_splits=min(5, len(set(groups))))
-    fit_idx, stop_idx = next(splits.split(groups, groups=groups))
+    for fit_idx, stop_idx in splits.split(groups, groups=groups):
+        if train_df.label.iloc[fit_idx].nunique() == 2 and train_df.label.iloc[stop_idx].nunique() == 2:
+            break
+    else:
+        raise ValueError("Early stopping requires both labels in fit and stopping partitions")
     stop_df = train_df.iloc[stop_idx]
     train_df = train_df.iloc[fit_idx]
-    if train_df.label.nunique() != 2 or stop_df.label.nunique() != 2:
-        raise ValueError("Early stopping requires both labels in fit and stopping partitions")
     if args.model_type == "temporal_cnn":
         if x_train_raw is None or x_val_raw is None:
             raise RuntimeError("Temporal model selected but raw sequence tensors were not provided.")
@@ -421,13 +462,9 @@ def _augment_scored_encounters(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def main() -> int:
-    args = parse_args()
-    torch.manual_seed(RANDOM_STATE)
-    np.random.seed(RANDOM_STATE)
-    train_mode = resolve_train_data_mode(args.train_data)
-    df = _load_labeled_encounters(train_mode, max_demos=args.max_demos)
-    feature_cols = temporal_channel_columns() if args.model_type == "temporal_cnn" else select_encounter_feature_columns(df)
+def _prepare_features(df, train_mode, args, *, write_cache=False):
+    feature_cols = (temporal_channel_columns() if args.model_type == "temporal_cnn"
+                    else [c for c in select_encounter_feature_columns(df) if c != "encounter_version"])
     if not feature_cols:
         raise RuntimeError("No encounter feature columns selected for neural net training.")
     raw_temporal = None
@@ -443,17 +480,22 @@ def main() -> int:
                 channel_cols=feature_cols,
                 temporal_workers=args.temporal_workers,
             )
-            _save_temporal_cache(df, train_mode, args.seq_len, feature_cols, raw_temporal)
+            if write_cache:
+                _save_temporal_cache(df, train_mode, args.seq_len, feature_cols, raw_temporal)
         print(f"[INFO] temporal tensor shape={raw_temporal.shape}")
+    return feature_cols, raw_temporal
 
+
+def _cross_fit(df, feature_cols, raw_temporal, args):
+    """Train the OOF base layer using only this partition's demos."""
     groups = df["demo_id"].astype(str).to_numpy()
     y = df["label"].to_numpy()
     n_groups = int(pd.Series(groups).nunique())
     n_splits = min(5, n_groups)
-    if n_splits < 2:
-        raise RuntimeError(f"Encounter NN training needs at least 2 unique demo groups, found {n_groups}.")
+    if n_splits < 3:
+        raise RuntimeError(f"Encounter NN training needs at least 3 unique demo groups, found {n_groups}.")
     cv = GroupKFold(n_splits=n_splits)
-    oof = np.zeros(len(df), dtype=np.float32)
+    oof = np.full(len(df), np.nan, dtype=np.float32)
     fold_summaries: list[dict[str, object]] = []
     best_epochs: list[int] = []
 
@@ -469,7 +511,7 @@ def main() -> int:
             args.pilot_summary.write_text(json.dumps(dict(metrics, fold=fold_id, torch_version=torch.__version__,
                                                          threads=torch.get_num_threads()), indent=2), encoding="utf8")
             print(f"[PILOT] {metrics}", flush=True)
-            return 0
+            return None
         oof[val_idx] = val_probs
         metrics["fold_id"] = fold_id
         metrics["train_rows"] = int(len(train_df))
@@ -478,10 +520,33 @@ def main() -> int:
         best_epochs.append(int(metrics["best_epoch"]))
         print(f"[FOLD {fold_id}] AP={metrics['average_precision']:.4f} ROC={metrics['roc_auc']:.4f} best_epoch={metrics['best_epoch']}")
 
+    if not np.isfinite(oof).all():
+        raise ValueError("Incomplete or non-finite encounter OOF predictions")
+    return oof, fold_summaries, int(np.median(best_epochs))
+
+
+def main() -> int:
+    args = parse_args()
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA requested for the encounter network, but PyTorch CUDA is unavailable")
+    if min(args.epochs, args.patience, args.seq_len) <= 0:
+        raise ValueError("Epochs, patience and sequence length must be positive")
+    torch.manual_seed(RANDOM_STATE)
+    np.random.seed(RANDOM_STATE)
+    train_mode = resolve_train_data_mode(args.train_data)
+    df = _load_labeled_encounters(train_mode, max_demos=args.max_demos)
+    contract = encounter_version(df)
+    feature_cols, raw_temporal = _prepare_features(df, train_mode, args, write_cache=True)
+    result = _cross_fit(df, feature_cols, raw_temporal, args)
+    if result is None:  # --pilot-summary
+        return 0
+    oof, fold_summaries, final_epochs = result
+    y = df["label"].to_numpy()
     oof_ap = float(average_precision_score(y, oof))
     oof_roc = float(roc_auc_score(y, oof))
     print(f"[OOF] AP={oof_ap:.4f} ROC={oof_roc:.4f}")
 
+    REPORTS_ROOT.mkdir(parents=True, exist_ok=True)
     reports = encounter_report_artifacts(REPORTS_ROOT, train_mode)
     scored_encounters = df.copy()
     scored_encounters["encounter_nn_score"] = oof
@@ -495,7 +560,6 @@ def main() -> int:
     player_feature_path = encounter_player_feature_path(PROCESSED_ROOT, train_mode)
     player_scores.to_parquet(player_feature_path, index=False)
 
-    final_epochs = int(np.median(best_epochs)) if best_epochs else max(1, args.epochs // 2)
     final_state, final_preproc = _fit_full_model(df, feature_cols, final_epochs, args, raw_x=raw_temporal)
     artifacts = encounter_model_artifacts(MODELS_ROOT, train_mode)
     MODELS_ROOT.mkdir(parents=True, exist_ok=True)
@@ -518,6 +582,13 @@ def main() -> int:
         "train_data_mode": train_mode,
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "max_demos": args.max_demos,
+        "encounter_version": contract,
+        "windows_sha256": _window_digest(df),
+        "inputs_sha256": _inputs_digest(df, feature_cols, raw_temporal),
+        "nn_hyperparameters": {name: getattr(args, name) for name in NN_DEFAULTS},
+        "player_features_sha256": artifact_digest(player_feature_path),
+        "artifacts_sha256": {k: artifact_digest(artifacts[k])
+                             for k in ("model", "features", "preproc")},
         "rows": int(len(df)),
         "demos": int(df["demo_id"].nunique()),
         "positive": int((df["label"] == 1).sum()),

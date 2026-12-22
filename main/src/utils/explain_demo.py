@@ -13,7 +13,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.utils.scoring import top_signal_titles
-from src.utils.feature_contract import LONG_RANGE_METRES
+from src.utils.feature_contract import LONG_RANGE_METRES, has_long_range_evidence, supported_reasons
 from src.utils.console import safe_print as _safe_print
 from src.utils.bootstrap_demo_ci import bootstrap_player_demo_ci
 from src.utils.project_paths import PROCESSED_ROOT
@@ -226,19 +226,20 @@ def build_reasons(top_row: pd.Series, eng: pd.DataFrame) -> tuple[list[dict], di
         severity = "high" if len(lr) >= 3 and lr_rate >= 0.40 else "medium" if len(lr) >= 2 and lr_rate >= 0.25 else "low"
         if rt_low_conf and severity in {"high", "medium"}:
             severity = "low"
-        reasons.append(
-            {
-                "title": "Long-range fast reaction (<=4 ticks)",
-                "severity": severity,
-                "summary": f"long_range_fast_rt_rate_4={lr_rate:.2%} over n={len(lr)} long-range kills",
-                "why_it_matters": "Very fast first-shot reactions at long range are comparatively rare.",
-                "evidence_file": "evidence_long_range_fast_rt_4.csv",
-                "confidence_note": "low confidence (rt_n<8)" if rt_low_conf else "normal",
-            }
-        )
+        if not lr.empty:
+            reasons.append(
+                {
+                    "title": "Long-range fast reaction (<=4 ticks)",
+                    "severity": severity,
+                    "summary": f"long_range_fast_rt_rate_4={lr_rate:.2%} over n={len(lr)} long-range kills",
+                    "why_it_matters": "Very fast first-shot reactions at long range are comparatively rare.",
+                    "evidence_file": "evidence_long_range_fast_rt_4.csv",
+                    "confidence_note": "low confidence (rt_n<8)" if rt_low_conf else "normal",
+                }
+            )
 
     # Add UI short reasons from ranked row when available.
-    ranked_short = _parse_top_reasons_field(top.get("top_reasons"))
+    ranked_short = supported_reasons(top, _parse_top_reasons_field(top.get("top_reasons")))
     for r in ranked_short:
         reasons.append(
             {
@@ -306,14 +307,14 @@ def _build_signals(top: pd.Series) -> dict:
             "headshot_rate": val("headshot_rate"),
             "thrusmoke_kill_rate": val("thrusmoke_kill_rate"),
             "rt_median": val("rt_median"),
-            "long_range_fast_rt_rate_4": val("long_range_fast_rt_rate_4"),
+            "long_range_fast_rt_rate_4": val("long_range_fast_rt_rate_4") if has_long_range_evidence(top) else None,
         },
         "lobby_percentiles": {
             "prefire_pct": val("prefire_pct"),
             "hs_pct": val("hs_pct"),
             "thrusmoke_pct": val("thrusmoke_pct"),
             "rt_median_pct": val("rt_median_pct"),
-            "long_fast_rt_pct": val("long_fast_rt_pct"),
+            "long_fast_rt_pct": val("long_fast_rt_pct") if has_long_range_evidence(top) else None,
         },
         "top_contributing_signals": top_signal_titles(top, top_k=5),
     }

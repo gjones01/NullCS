@@ -51,7 +51,7 @@ export default function AboutPage() {
         </div>
         <div>
           <p>NullCS is a research beta. Tests check which cases it misses and how often legitimate players receive high scores. The dataset labels are imperfect, and more independently reviewed matches are needed.</p>
-          <p>A newer model has been trained and is still being checked. The current download uses the earlier model; research results on GitHub explain which version was tested.</p>
+          <p>Beta 5 includes both retrained models. We rebuilt 895 replays, including 100 professional matches. After filtering for enough timing evidence, we evaluated 6,886 player results across 860 matches. Each match was held out while the models that scored it were trained.</p>
           <p>CS2 updates can also change the data stored in demos. Known issues with reading that data and interpreting scores are documented on GitHub.</p>
           <p>The app analyzes one demo at a time. Comparing the same player across several matches is a future feature.</p>
           <a className="text-link" href={`${githubUrl}/blob/main/RESULTS.md`} target="_blank" rel="noreferrer">Tests, results and limitations <ArrowUpRight size={16} /></a>

@@ -52,7 +52,9 @@ def read_result(root: Path, job: str, filename: str) -> dict:
         warnings.append('Participant coverage was not recorded for this analysis; the list contains scored players only.')
     warnings.append('Calibrated estimates reflect the research sample, not a validated chance of cheating in this match.')
     if trace.get('model_sha256') == 'f9016d95a144e1004f40c01f15b86879d9d9101cdda4659acaa261ac80610ea8':
-        warnings.append('The released CNN differs from the neural model used to create the ranking model\'s training features. Older test results do not establish this release\'s accuracy.')
+        warnings.append('The saved encounter predictions differ from the ones used to train this ranking model. Its accuracy with the released network remains unverified.')
+    if manifest.get('feature_contract_version', 1) == 1:
+        warnings.append('This model uses historical hit windows and range features. Repeated hits can count more than once. Range and visibility inputs do not establish what a player saw.')
     dropped = manifest.get("eligibility", {}).get("dropped_players", [])
     if dropped:
         warnings.append(f"{len(dropped)} attackers had fewer than 5 kills with timing and were excluded.")
@@ -67,6 +69,7 @@ def read_result(root: Path, job: str, filename: str) -> dict:
         warnings.append('This parser version can retain stale input values in some demos, which may affect scores.')
     return dict(schema_version='nullcs.desktop.v1', job_id=job, filename=filename,
         map_name=str(data['map_name'].iloc[0]), players=players, warnings=warnings, coverage=coverage,
+        feature_contract_version=manifest.get('feature_contract_version', 1),
         model=dict(name=Path(str(trace.get('model_artifact_path', ''))).name,
                    sha256=trace.get('model_sha256'), calibration_used=bool(trace.get('calibration_used'))),
         parser_version=provenance.get('demoparser2_version'))

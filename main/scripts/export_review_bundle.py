@@ -23,6 +23,7 @@ from src.utils.explain_demo import (  # noqa: E402
     default_config,
     load_demo_context,
 )
+from src.utils.feature_contract import has_long_range_evidence, supported_reasons
 from src.utils.behavioral_context import build_demo_interpretations  # noqa: E402
 from src.utils.project_paths import PROCESSED_ROOT  # noqa: E402
 
@@ -106,7 +107,10 @@ def _sanitize_top_reasons(value: Any) -> list[dict[str, str]]:
 
 
 def _summary_metrics(row: pd.Series) -> dict[str, float | None]:
-    return {key: _safe_float(row.get(key), None) for key in DEFAULT_SUMMARY_KEYS}
+    values = {key: _safe_float(row.get(key), None) for key in DEFAULT_SUMMARY_KEYS}
+    if not has_long_range_evidence(row):
+        values["long_range_fast_rt_rate_4"] = None
+    return values
 
 
 def _risk_value(row: pd.Series, raw_col: str) -> float:
@@ -124,7 +128,7 @@ def _player_row(row: pd.Series, raw_col: str, interpretation: dict[str, Any] | N
         "ci_high": None,
         "risk_band": str(row.get("risk_band", "unknown")),
         "features_summary": _summary_metrics(row),
-        "top_reasons": _sanitize_top_reasons(row.get("top_reasons")),
+        "top_reasons": supported_reasons(row, _sanitize_top_reasons(row.get("top_reasons"))),
         "interpretation": _safe_json_value(interpretation),
     }
 
@@ -166,7 +170,7 @@ def _minimal_score_trace(row: pd.Series, raw_col: str) -> dict[str, Any]:
             "prefire_pct": bool((_safe_float(row.get("prefire_pct"), 0.0) or 0.0) >= 0.9),
             "thrusmoke_pct": bool((_safe_float(row.get("thrusmoke_pct"), 0.0) or 0.0) >= 0.9),
             "hs_pct": bool((_safe_float(row.get("hs_pct"), 0.0) or 0.0) >= 0.9),
-            "long_fast_rt_pct": bool((_safe_float(row.get("long_fast_rt_pct"), 0.0) or 0.0) >= 0.9),
+            "long_fast_rt_pct": has_long_range_evidence(row) and bool((_safe_float(row.get("long_fast_rt_pct"), 0.0) or 0.0) >= 0.9),
         },
         "feature_row": {key: _safe_float(row.get(key), None) for key in SAFE_TRACE_FEATURE_KEYS},
     }
@@ -319,6 +323,10 @@ def main() -> int:
             "interpretation": _safe_json_value(interpretation),
         }
         score_traces[steamid] = debug_trace_map.get(steamid) or _minimal_score_trace(row, cfg.proba_col)
+        if not has_long_range_evidence(row):
+            flags = score_traces[steamid].get("high_tag_flags")
+            if isinstance(flags, dict):
+                flags["long_fast_rt_pct"] = False
         evidence_tables[steamid] = {
             filename: _evidence_table(str(args.demo), steamid, filename, df, args.rows_per_evidence)
             for filename, df in evidence.items()

@@ -154,7 +154,7 @@ export function PipelineCards({
               )}
               {i === 5 && (
                 <img
-                  src="/assets/observatory/desktop-results.png"
+                  src="/assets/observatory/desktop-results-beta5.png"
                   alt="NullCS report showing ten players ranked for review on de_inferno"
                   loading="lazy"
                 />

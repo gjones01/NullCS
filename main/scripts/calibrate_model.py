@@ -18,7 +18,11 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.utils.project_paths import PROCESSED_ROOT
-from src.utils.training_mode import model_artifact_paths, report_artifact_paths, resolve_train_data_mode
+from src.utils.feature_contract import artifact_digest
+from src.utils.training_mode import (
+    model_artifact_paths, model_artifact_paths_for_stem, player_features_path,
+    report_artifact_paths, report_artifact_paths_for_suffix, resolve_train_data_mode,
+)
 
 
 MODELS_ROOT = PROCESSED_ROOT / "models"
@@ -28,26 +32,75 @@ REPORTS_ROOT = PROCESSED_ROOT / "reports"
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Fit probability calibrator from OOF-only predictions.")
     ap.add_argument("--train-data", default=None, help="Training data mode: local, cs2cd, or merged.")
+    ap.add_argument("--artifact-stem", help="Same artifact stem as training and evaluation.")
+    ap.add_argument("--oof-path", type=Path, help="Explicit CSV or Parquet predictions file. Required when both default files exist.")
     ap.add_argument("--bins", type=int, default=12)
     ap.add_argument("--min-isotonic-positives", type=int, default=25)
-    ap.add_argument("--oof-path", type=Path, help="Explicit CSV or Parquet predictions file. Required when both default files exist.")
+    ap.add_argument(
+        "--method",
+        choices=["auto", "sigmoid", "isotonic"],
+        default="auto",
+        help=(
+            "Calibration map. 'auto' uses Platt scaling: isotonic on this score collapses "
+            "thousands of rows into a few plateaus (measured 93 distinct values for 6,886 rows), "
+            "which destroys ranking resolution. Isotonic stays available explicitly."
+        ),
+    )
     return ap.parse_args()
 
 
-def load_oof(csv_path: Path, parquet_path: Path, explicit_path: Path | None = None) -> pd.DataFrame:
+def oof_path(csv_path: Path, parquet_path: Path, explicit_path: Path | None = None) -> Path:
     if explicit_path is not None:
-        if explicit_path.suffix.lower() == ".parquet":
-            return pd.read_parquet(explicit_path)
-        if explicit_path.suffix.lower() == ".csv":
-            return pd.read_csv(explicit_path)
-        raise ValueError("--oof-path must be a CSV or Parquet file.")
+        if explicit_path.suffix.lower() not in (".csv", ".parquet"):
+            raise ValueError("--oof-path must be a CSV or Parquet file.")
+        return explicit_path
     if csv_path.exists() and parquet_path.exists():
-        raise ValueError("Both CSV and Parquet predictions exist. They may describe different runs. Choose the verified input with --oof-path; file dates alone do not establish which is correct.")
-    if parquet_path.exists():
-        return pd.read_parquet(parquet_path)
-    if csv_path.exists():
-        return pd.read_csv(csv_path)
+        raise ValueError("Both CSV and Parquet predictions exist. Select a verified input with --oof-path.")
+    for path in (csv_path, parquet_path):
+        if path.exists():
+            return path
     raise FileNotFoundError(f"Missing OOF predictions file. Expected {parquet_path} or {csv_path}.")
+
+
+def load_oof(csv_path: Path, parquet_path: Path, explicit_path: Path | None = None) -> pd.DataFrame:
+    path = oof_path(csv_path, parquet_path, explicit_path)
+    return pd.read_parquet(path) if path.suffix.lower() == ".parquet" else pd.read_csv(path)
+
+
+def verify_oof(artifacts, mode, source):
+    """Conditional, in-sample and stale results must never become a serving calibrator."""
+    training = json.loads(artifacts["training_manifest"].read_text(encoding="utf8"))
+    evaluation = json.loads(artifacts["eval_summary"].read_text(encoding="utf8"))
+    source_digest = artifact_digest(source)
+    if (evaluation.get("evaluation_mode") != "oof"
+            or evaluation.get("stack_evaluation") not in {"nested", "none"}
+            or evaluation.get("oof_sha256", {}).get(source.suffix[1:].lower()) != source_digest):
+        raise ValueError("Calibration requires the matching grouped OOF predictions from evaluate_xgb_gridcv.py")
+    digests = dict(model_sha256=artifact_digest(artifacts["model"]),
+                   feature_list_sha256=artifact_digest(artifacts["features"]),
+                   table_sha256=artifact_digest(player_features_path(PROCESSED_ROOT, mode)))
+    for record in (training, evaluation):
+        if record.get("train_data_mode") != mode or any(record.get(k) != v for k, v in digests.items()):
+            raise ValueError("Training, evaluation and current model, features or player table do not match")
+    for key in ("upweight_positive_demos", "positive_demo_weight"):
+        if training.get(key) != evaluation.get(key):
+            raise ValueError("Training and evaluation sample weights do not match")
+    expected_stack = "nested" if any(c.startswith("enn_") for c in training["feature_columns"]) else "none"
+    if (evaluation["stack_evaluation"] != expected_stack or
+            evaluation.get("encounter_manifest_sha256") != training["aggregate_summary"].get("encounter_manifest_sha256")):
+        raise ValueError("Training and evaluation encounter stacks do not match")
+    return {**digests, "oof_source_sha256": source_digest, "stack_evaluation": expected_stack,
+            "eval_summary_sha256": artifact_digest(artifacts["eval_summary"])}
+
+
+def fit_calibration(y, p_raw, method="auto", min_isotonic_positives=25):
+    """Use the same mapping policy for fold-local and final calibration."""
+    p_raw = np.clip(p_raw, 1e-6, 1 - 1e-6)
+    if method == "isotonic" and np.sum(y == 1) >= min_isotonic_positives and len(y) >= 200:
+        model = IsotonicRegression(out_of_bounds="clip").fit(p_raw, y)
+        return {"method": "isotonic", "model": model}
+    model = LogisticRegression(solver="lbfgs", max_iter=2000).fit(p_raw.reshape(-1, 1), y)
+    return {"method": "sigmoid", "model": model}
 
 
 def binned_curve(y: np.ndarray, p_raw: np.ndarray, p_cal: np.ndarray, bins: int) -> pd.DataFrame:
@@ -71,10 +124,18 @@ def binned_curve(y: np.ndarray, p_raw: np.ndarray, p_cal: np.ndarray, bins: int)
 def main() -> int:
     args = parse_args()
     train_mode = resolve_train_data_mode(args.train_data)
-    artifact_paths = model_artifact_paths(MODELS_ROOT, train_mode)
-    report_paths = report_artifact_paths(REPORTS_ROOT, train_mode)
+    stem = str(args.artifact_stem or "").strip()
+    if stem:
+        artifact_paths = model_artifact_paths_for_stem(MODELS_ROOT, stem)
+        report_paths = report_artifact_paths_for_suffix(REPORTS_ROOT, f"_{stem}")
+    else:
+        artifact_paths = model_artifact_paths(MODELS_ROOT, train_mode)
+        report_paths = report_artifact_paths(REPORTS_ROOT, train_mode)
 
-    df = load_oof(report_paths["player_oof_csv"], report_paths["player_oof_parquet"], args.oof_path)
+    csv, parquet = report_paths["player_oof_csv"], report_paths["player_oof_parquet"]
+    oof_source = oof_path(csv, parquet, args.oof_path)
+    provenance = verify_oof(artifact_paths, train_mode, oof_source)
+    df = load_oof(csv, parquet, oof_source)
     raw_col = "proba_raw_oof" if "proba_raw_oof" in df.columns else "proba_cheater_oof"
     if "y_true" not in df.columns or raw_col not in df.columns:
         raise ValueError(f"OOF file must contain y_true and {raw_col} columns.")
@@ -88,20 +149,9 @@ def main() -> int:
     if n == 0 or n_pos == 0 or n_neg == 0:
         raise ValueError("Need both positive and negative OOF rows for calibration.")
 
-    method = "isotonic"
-    if n_pos < int(args.min_isotonic_positives) or n < 200:
-        method = "sigmoid"
-
-    if method == "isotonic":
-        model = IsotonicRegression(out_of_bounds="clip")
-        model.fit(p_raw, y)
-        payload = {"method": "isotonic", "model": model}
-        p_cal = np.clip(model.predict(p_raw), 0.0, 1.0)
-    else:
-        model = LogisticRegression(solver="lbfgs", max_iter=2000)
-        model.fit(p_raw.reshape(-1, 1), y)
-        payload = {"method": "sigmoid", "model": model}
-        p_cal = np.clip(model.predict_proba(p_raw.reshape(-1, 1))[:, 1], 0.0, 1.0)
+    payload = fit_calibration(y, p_raw, args.method, args.min_isotonic_positives)
+    method, model = payload["method"], payload["model"]
+    p_cal = model.predict(p_raw) if method == "isotonic" else model.predict_proba(p_raw.reshape(-1, 1))[:, 1]
 
     dump(payload, artifact_paths["calibrator"])
     print(f"[OK] wrote calibrator: {artifact_paths['calibrator']}")
@@ -112,6 +162,12 @@ def main() -> int:
         "n_pos": int(n_pos),
         "n_neg": int(n_neg),
         "method": method,
+        "method_requested": args.method,
+        "oof_source_path": str(oof_source),
+        **provenance,
+        "calibration_sha256": artifact_digest(artifact_paths["calibrator"]),
+        "n_unique_raw": int(pd.Series(p_raw).nunique()),
+        "n_unique_calibrated": int(pd.Series(p_cal).nunique()),
         "raw_brier": float(brier_score_loss(y, p_raw)),
         "calibrated_brier": float(brier_score_loss(y, p_cal)),
         "raw_logloss": float(log_loss(y, p_raw)),

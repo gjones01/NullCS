@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 
@@ -7,6 +8,9 @@ import numpy as np
 import pandas as pd
 
 from src.utils.project_paths import MODELS_ROOT
+from src.utils.feature_contract import (
+    LONG_RANGE_REASON, artifact_digest, has_long_range_evidence, model_feature_settings,
+)
 from src.utils.model_registry import default_model_stem
 
 
@@ -113,14 +117,18 @@ def top_signal_titles(row: pd.Series, top_k: int = 3) -> list[dict]:
         ("prefire_pct", "High prefire percentile", False),
         ("thrusmoke_pct", "High through-smoke percentile", False),
         ("hs_pct", "High headshot percentile", False),
-        ("long_fast_rt_pct", "High long-range fast-RT percentile", False),
+        ("long_fast_rt_pct", LONG_RANGE_REASON, False),
         ("rt_median_pct", "Low RT-median percentile", True),
     ]:
+        if key == "long_fast_rt_pct" and not has_long_range_evidence(row):
+            continue
         v = row.get(key, np.nan)
         if pd.isna(v):
             continue
         val = float(v)
         suspicious = (1.0 - val) if invert else val
+        if key == "long_fast_rt_pct" and suspicious <= 0.5:
+            continue  # sole observation or a tie at the midpoint
         candidates.append((title, suspicious))
     candidates.sort(key=lambda x: x[1], reverse=True)
     out = []
@@ -146,6 +154,12 @@ def load_calibrator(path: Path = CALIBRATOR_PATH, model_path: Path | None = None
             return None
     if not path.exists():
         return None
+    if model_path is not None and model_feature_settings(Path(model_path))[0] >= 2:
+        summary_path = path.with_name(f"{Path(model_path).stem}_calibration_summary.json")
+        summary = json.loads(summary_path.read_text(encoding="utf8")) if summary_path.exists() else {}
+        if (summary.get("model_sha256") != artifact_digest(Path(model_path)) or
+                summary.get("calibration_sha256") != artifact_digest(path)):
+            raise ValueError("Calibration does not match this model. Recalibrate from its nested predictions.")
     from joblib import load
 
     return load(path)

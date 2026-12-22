@@ -58,6 +58,9 @@ def main():
     if len(features)!=449 or len(set(features))!=449:
         raise ValueError('Expected unique 449-feature contract')
     encounters=pd.read_parquet(source/'encounters.parquet')
+    from src.utils.feature_contract import encounter_version
+    if encounter_version(encounters) != 1:
+        raise ValueError("The archived baseline requires its original windows. Use train_encounter_nn for v2.")
     kills=pd.read_parquet(source/'kills.parquet')
     raw=np.load(source/'temporal.npy',mmap_mode='r',allow_pickle=False)
     if raw.shape!=(len(encounters),len(channels),32):
@@ -77,9 +80,9 @@ def main():
     # Fail on data/schema issues before spending time fitting neural networks.
     dev_kills=kills[kills.demo_id.isin(fold['development'])]
     dev_enc=encounters[encounters.demo_id.isin(fold['development'])]
-    preliminary=aggregate_kill_and_encounter_frames(dev_kills,dev_enc)
+    preliminary=aggregate_kill_and_encounter_frames(dev_kills,dev_enc,feature_version=1)
     eligible=set(preliminary.demo_id.astype(str))
-    handcrafted=aggregate_kill_and_encounter_frames(kills,encounters,shrinkage_fit_demo_ids=eligible)
+    handcrafted=aggregate_kill_and_encounter_frames(kills,encounters,shrinkage_fit_demo_ids=eligible,feature_version=1)
     references=handcrafted.attrs['shrinkage_references']
     known_encounters=encounters[['demo_id','attacker_steamid']].drop_duplicates()
     coverage=handcrafted[['demo_id','attacker_steamid']].merge(known_encounters,how='left',indicator=True)

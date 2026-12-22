@@ -14,7 +14,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.adapters.demoparser2_local import load_demo as load_demoparser2_demo
-from src.features.build_cs2cd_engagement_features import build_match_outputs
+from src.features.build_cs2cd_engagement_features import _current_cache, build_match_outputs
+from src.utils.feature_contract import ENCOUNTER_VERSION
 from src.utils.project_paths import DEMOS_ROOT, LEGIT_PRO_RENAMED_ROOT
 
 
@@ -51,7 +52,9 @@ def _process_one_demo(demo_path: str, overwrite: bool) -> tuple[str, str, str | 
     demo_id = _demo_id_for_file(src)
     demo_dir, kill_out, enc_out, meta_out = _output_paths(demo_id)
     try:
-        if kill_out.exists() and enc_out.exists() and not overwrite:
+        if _current_cache(kill_out, enc_out, meta_out, overwrite):
+            if not json.loads(meta_out.read_text(encoding="utf8")).get("damage_source"):
+                raise ValueError("Pro cache predates firearm damage recovery. Rebuild with --overwrite.")
             return "skipped", demo_id, None
 
         match = load_demoparser2_demo(src, demo_id=demo_id)
@@ -66,6 +69,9 @@ def _process_one_demo(demo_path: str, overwrite: bool) -> tuple[str, str, str | 
             "demo_id": demo_id,
             "source_demo": str(src),
             "source_type": "legit_pro_renamed",
+            "damage_source": match.parser_provenance["damage_source"],
+            "parser_provenance": match.parser_provenance,
+            "encounter_version": ENCOUNTER_VERSION,
             "map_name": match.map_name,
             "n_kills": int(len(kill_rows)),
             "n_encounters": int(len(encounter_rows)),

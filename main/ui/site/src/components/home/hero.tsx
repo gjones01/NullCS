@@ -26,7 +26,7 @@ export function Hero() {
             <p className="mt-6 max-w-2xl text-lg leading-8 text-zinc-400 sm:text-xl">
               NullCS parses Counter-Strike 2 <span className="text-zinc-200">.dem</span> files into tick-level encounter
               windows, computes 449 player-demo signals, and ranks review-worthy players with evidence attached. The current
-              public benchmark uses 894 demos and 281,792 encounter windows.
+              public benchmark uses 895 demos and 173,072 encounter windows.
             </p>
           </Reveal>
           <Reveal delay={0.18}>

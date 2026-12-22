@@ -35,6 +35,32 @@ $modelFiles = @(
   "encounter_nn_cs2cd_preproc.pkl", "encounter_nn_cs2cd_training_manifest.json"
 )
 $trainingManifest = Get-Content -Raw -LiteralPath (Join-Path $RepoRoot 'main\data\processed\models\xgb_player_level_cs2cd_training_manifest.json') | ConvertFrom-Json
+if ($trainingManifest.aggregate_summary.filters.feature_contract_version -eq 2) {
+  # A bundle can match the source directory and still mix incompatible training artifacts.
+  $modelRoot = Join-Path $RepoRoot 'main\data\processed\models'
+  $nn = Get-Content -Raw -LiteralPath (Join-Path $modelRoot 'encounter_nn_cs2cd_training_manifest.json') | ConvertFrom-Json
+  $cal = Get-Content -Raw -LiteralPath (Join-Path $modelRoot 'xgb_player_level_cs2cd_calibration_summary.json') | ConvertFrom-Json
+  $digests = @{
+    'encounter_nn_cs2cd_training_manifest.json' = $trainingManifest.aggregate_summary.encounter_manifest_sha256
+    'encounter_nn_cs2cd.pt' = $nn.artifacts_sha256.model
+    'encounter_nn_cs2cd_features.json' = $nn.artifacts_sha256.features
+    'encounter_nn_cs2cd_preproc.pkl' = $nn.artifacts_sha256.preproc
+    'xgb_player_level_cs2cd.json' = $trainingManifest.model_sha256
+    'xgb_player_level_cs2cd_features.txt' = $trainingManifest.feature_list_sha256
+    'xgb_player_level_cs2cd_calibration.pkl' = $cal.calibration_sha256
+  }
+  foreach ($name in $digests.Keys) {
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $modelRoot $name)).Hash -ne $digests[$name]) {
+      throw "Model artifact does not match training metadata: $name"
+    }
+  }
+  if ($cal.model_sha256 -ne $trainingManifest.model_sha256 -or
+      $cal.feature_list_sha256 -ne $trainingManifest.feature_list_sha256 -or
+      $cal.table_sha256 -ne $trainingManifest.table_sha256 -or $cal.stack_evaluation -ne 'nested') {
+    throw 'Calibration metadata does not match the nested training run.'
+  }
+  $modelFiles += "xgb_player_level_cs2cd_calibration_summary.json"
+}
 if ($trainingManifest.pipeline_semantics -eq "corrected-v2") {
   $modelFiles += "xgb_player_level_cs2cd_pipeline_contract.json"
 }

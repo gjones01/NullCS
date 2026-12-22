@@ -1,5 +1,35 @@
 # NullCS desktop beta
 
+## 0.1.0-beta.5 · December 22, 2026
+
+The Windows app ships the retrained encounter network, 449-feature XGBoost
+ranker, preprocessing, shrinkage references and sigmoid calibration together.
+Reanalyze a demo to see the updated scores. Saved reports retain their old values.
+The Score guide uses held-out raw scores from the matching model family.
+
+On the same Inferno validation replay, both releases scored ten players.
+The same three players appeared first in the same order. The highest review
+score went from 5.03 to 1.67 out of 100. This is one replay and the score
+change reflects both the model and calibration. It cannot measure accuracy.
+
+The rebuild groups overlapping hits, uses reported HP when available and
+recovers firearm hits on older patches. Long-range timing now requires an
+actual opportunity beyond the corrected 38.1 m threshold. See
+[the evaluation](RESULTS.md) for coverage, misses and false positives.
+
+Download the x64 setup executable and verify its SHA-256 against
+`SHA256SUMS.txt`. This community beta is unsigned. Windows may show an
+unknown-publisher warning. Keep security protections enabled. Updates are
+manual. No training GPU or separate Python installation is needed to run it.
+
+For source builds, extract the matching `nullcs-model-artifacts.zip` into
+`main/data/processed/`. It includes nine files under `models/` and
+`player_features_cs2cd_shrinkage.json` beside that directory. The installer
+includes these files. The unsigned Windows build uses CPU PyTorch 2.11.0,
+demoparser2 0.42.2, XGBoost 3.3.0 and scikit-learn 1.9.0. The separate
+release build lock specifies PyTorch 2.13.0. See the attached dependency
+inventory for the versions packaged in this installer.
+
 ## 0.1.0-beta.4 - December 14, 2026
 
 The Windows interface now opens directly to demo selection. Follow the local

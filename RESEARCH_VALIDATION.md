@@ -1,10 +1,12 @@
 # Research notes
 
-Updated October 15, 2026.
+## December 22, 2026
 
-NullCS turns CS2 demo data into a ranked list of players for replay review.
-The desktop beta works locally. The next model is still being tested.
-See [results](RESULTS.md) for the current internal benchmarks.
+Desktop beta 5 ships the full retrain. See the [audit and training steps](docs/DeepSeekValidation.md),
+[methodology](METHODOLOGY.md) and [held-out results](RESULTS.md). The October
+notes below describe earlier experiments and the release decision at that time.
+
+## October 15, 2026 archive
 
 ## Why we rebuilt the evaluation
 

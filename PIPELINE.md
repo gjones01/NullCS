@@ -1,5 +1,7 @@
 # Pipeline
 
+For the **beta 5** training sequence, use [the full rebuild steps](docs/DeepSeekValidation.md#rebuilding-a-candidate). They cover both datasets, nested CNN and XGBoost selection, evaluation and sigmoid calibration. The commands below document individual tools and historical experiments.
+
 Run commands at the repository root with the existing `NewAnubisTri/.venv`
 interpreter. The historical player table is frozen. The current builder cannot
 reconstruct all its embedded neural-network features.
@@ -45,7 +47,7 @@ windows). `infer_demo_from_path.py` delegates to that pipeline. The demo's
 `eligibility.json` lists excluded players. The report manifest records the
 model-specific distance cutoff, parser provenance and eligibility.
 
-## Frozen-table evaluation
+## Historical frozen-table evaluation
 
 The local December comparison uses
 `main/data/web_validation/audit-nested-1213/{contract,without_lobby}`.

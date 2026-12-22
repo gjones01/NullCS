@@ -12,7 +12,7 @@ MAIN_ROOT = Path(__file__).resolve().parents[2]
 if str(MAIN_ROOT) not in sys.path:
     sys.path.insert(0, str(MAIN_ROOT))
 
-from src.adapters.cs2cd_adapter import CS2CDMatch
+from src.adapters.cs2cd_adapter import CS2CDMatch, attach_health_damage
 
 
 CRITICAL_TICK_COLUMNS = {
@@ -269,6 +269,33 @@ def _damages_table(df: pd.DataFrame, round_starts: list[int]) -> pd.DataFrame:
     return out[cols].reset_index(drop=True)
 
 
+# Older GOTV demos (including the patch 14129 pro cohort) omit bullet_damage.
+# Use an allowlist so blast, fire, knife, world and unclassified damage never
+# become firearm events. player_hurt uses base weapon names on these builds.
+_FIREARMS = frozenset("""
+    ak47 aug awp bizon cz75a deagle elite famas fiveseven g3sg1 galilar glock
+    hkp2000 m249 m4a1 m4a1_silencer mac10 mag7 mp5sd mp7 mp9 negev nova p250
+    p90 revolver sawedoff scar20 sg556 ssg08 tec9 ump45 usp_silencer xm1014
+""".split())
+
+
+def _damage_events(bullets: pd.DataFrame, hurts: pd.DataFrame, starts: list[int]) -> pd.DataFrame:
+    if not bullets.empty:
+        return attach_health_damage(_damages_table(bullets, starts), hurts)
+    required = {"tick", "weapon", "attacker_steamid", "user_steamid", "dmg_health"}
+    if hurts.empty or not required.issubset(hurts):
+        raise ValueError("No bullet_damage stream or usable player_hurt events for encounter scoring")
+    weapon = hurts["weapon"].astype("string").str.lower().str.strip().str.removeprefix("weapon_")
+    shots = hurts.loc[weapon.isin(_FIREARMS)].dropna(subset=["attacker_steamid", "user_steamid", "tick"])
+    for key in ("attacker_steamid", "user_steamid"):
+        shots = shots[~shots[key].astype(str).str.strip().isin(["", "0"])]
+    if shots.empty:
+        raise ValueError("No firearm hits in player_hurt and no bullet_damage stream")
+    # One record per reported damage event, including multiple pellets per tick.
+    raw = shots[["tick", "attacker_steamid", "user_steamid"]].rename(columns={"user_steamid": "victim_steamid"})
+    return attach_health_damage(_damages_table(raw, starts), shots)
+
+
 def _ticks_table(parser: DemoParser) -> pd.DataFrame:
     df = parser.parse_ticks(list(WANTED_TICK_PROPS))
     out = df if isinstance(df, pd.DataFrame) else pd.DataFrame(df)
@@ -306,7 +333,7 @@ def _ticks_table(parser: DemoParser) -> pd.DataFrame:
     return out.reset_index(drop=True)
 
 
-def load_demo(demo_path: str | Path, demo_id: str) -> CS2CDMatch:
+def load_demo(demo_path: str | Path, demo_id: str, *, include_damage_amounts: bool = True) -> CS2CDMatch:
     path = Path(demo_path)
     parser = DemoParser(str(path))
     header = parser.parse_header()
@@ -324,7 +351,11 @@ def load_demo(demo_path: str | Path, demo_id: str) -> CS2CDMatch:
     ticks_df = _ticks_table(parser)
 
     kills = _kills_table(kills_raw, round_start_ticks, map_name)
-    damages = _damages_table(damages_raw, round_start_ticks)
+    if include_damage_amounts:
+        damages = _damage_events(damages_raw, _safe_event(parser, "player_hurt"), round_start_ticks)
+        provenance["damage_source"] = "player_hurt" if damages_raw.empty else "bullet_damage"
+    else:
+        damages = _damages_table(damages_raw, round_start_ticks)
     shots = _shots_table(shots_raw)
 
     try:

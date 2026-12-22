@@ -15,7 +15,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 from src.features import aggregate_player_features as agg_mod
 from src.utils.project_paths import MODELS_ROOT
-from src.utils.feature_contract import model_distance_threshold, LONG_RANGE_METRES
+from src.utils.feature_contract import FEATURE_CONTRACT_VERSION, LONG_RANGE_METRES, model_feature_settings
 from src.utils.model_registry import resolve_model_artifacts
 from src.utils.scoring import ensure_no_forbidden_features, load_calibrator
 
@@ -35,7 +35,14 @@ class BootstrapCIResult:
     n_boot: int
 
 
-def _aggregate_one_player_from_events(events: pd.DataFrame, demo_id: str, player_row: pd.Series, long_range_metres: float = LONG_RANGE_METRES) -> pd.DataFrame:
+def _aggregate_one_player_from_events(
+    events: pd.DataFrame,
+    demo_id: str,
+    player_row: pd.Series,
+    long_range_metres: float = LONG_RANGE_METRES,
+    *,
+    feature_version: int = FEATURE_CONTRACT_VERSION,
+) -> pd.DataFrame:
     d = events.copy()
     d["demo_id"] = demo_id
     d["label"] = int(player_row.get("label", 0))
@@ -48,6 +55,7 @@ def _aggregate_one_player_from_events(events: pd.DataFrame, demo_id: str, player
         ("distance", np.nan),
         ("headshot", False),
         ("is_thrusmoke", False),
+        ("is_micropeek_4", False),
         ("round_num", np.nan),
         ("kill_tick", np.nan),
         ("victim_steamid", ""),
@@ -55,6 +63,12 @@ def _aggregate_one_player_from_events(events: pd.DataFrame, demo_id: str, player
     ]:
         if col not in d.columns:
             d[col] = default
+
+    legacy = feature_version == 1
+    if not legacy:
+        for col in ("rt_ticks", "distance"):
+            values = pd.to_numeric(d[col], errors="coerce")
+            d[col] = values.where(np.isfinite(values))
 
     key_cols = ["demo_id", "map_name", "attacker_steamid", "attacker_name", "label"]
     rows = [agg_mod.build_row(g, long_range_metres) for _, g in d.groupby(key_cols, sort=False)]
@@ -69,12 +83,20 @@ def _aggregate_one_player_from_events(events: pd.DataFrame, demo_id: str, player
     agg["rt_le_2_rate"] = [agg_mod.laplace(s, n) for s, n in zip(agg["rt_le_2_count"], agg["rt_n"])]
     agg["rt_le_4_rate"] = [agg_mod.laplace(s, n) for s, n in zip(agg["rt_le_4_count"], agg["rt_n"])]
     agg["prefire_rate"] = [agg_mod.laplace(s, n) for s, n in zip(agg["prefire_count"], agg["n_kills"])]
-    agg["prefire_long_range_rate"] = [agg_mod.laplace(s, n) for s, n in zip(agg["prefire_long_range_count"], agg["n_kills"])]
     agg["prefire_repeat_victims"] = [agg_mod.laplace(s, n) for s, n in zip(agg["prefire_victim_n"], agg["n_victims"])]
     agg["thrusmoke_kill_rate"] = [agg_mod.laplace(s, n) for s, n in zip(agg["thrusmoke_kills"], agg["n_kills"])]
     agg["thrusmoke_round_rate"] = [agg_mod.laplace(s, n) for s, n in zip(agg["thrusmoke_rounds"], agg["rounds_played"])]
-    agg["long_range_fast_rt_rate"] = [agg_mod.laplace(s, n) for s, n in zip(agg["long_range_fast_rt_count"], agg["long_range_kills_with_rt"])]
-    agg["long_range_fast_rt_rate_4"] = [agg_mod.laplace(s, n) for s, n in zip(agg["long_range_fast_rt_4_count"], agg["long_range_kills_with_rt"])]
+    agg_mod.apply_long_range_rates(agg, legacy=legacy)
+    if not legacy:
+        # Lobby ranks otherwise come from the original draw. A resample can
+        # lose all timed distant kills or fall under the RT evidence floor.
+        unsupported = (agg["long_range_kills_with_rt"] == 0) | (agg["rt_n"] < agg_mod.MIN_RT_EVIDENCE)
+        if unsupported.any():
+            for col in (
+                "prefire_long_range_rate", "long_range_fast_rt_rate", "long_range_fast_rt_rate_4",
+                "long_fast_rt_pct", "long_fast_rt_z", "prefire_long_range_pct", "prefire_long_range_z",
+            ):
+                agg.loc[unsupported, col] = np.nan
     agg["rifle_kill_share"] = [agg_mod.laplace(s, n) for s, n in zip(agg["rifle_kills"], agg["n_kills"])]
     agg["pistol_kill_share"] = [agg_mod.laplace(s, n) for s, n in zip(agg["pistol_kills"], agg["n_kills"])]
     agg["awp_smg_kill_share"] = [agg_mod.laplace(s, n) for s, n in zip(agg["awp_smg_kills"], agg["n_kills"])]
@@ -119,7 +141,7 @@ def bootstrap_player_demo_ci(
     xgb_model = XGBClassifier()
     xgb_model.load_model(str(model_path))
     calibrator = load_calibrator(model_path=model_path)
-    long_range_metres = model_distance_threshold(model_path)
+    feature_version, long_range_metres = model_feature_settings(model_path)
 
     p = engagement_df.copy()
     p["attacker_steamid"] = p["attacker_steamid"].astype(str).str.strip()
@@ -132,7 +154,10 @@ def bootstrap_player_demo_ci(
     for _ in range(int(max(10, n_boot))):
         idx = rng.integers(0, len(p), size=len(p))
         sampled = p.iloc[idx].copy()
-        agg = _aggregate_one_player_from_events(sampled, demo_id=demo_id, player_row=ranked_row, long_range_metres=long_range_metres)
+        agg = _aggregate_one_player_from_events(
+            sampled, demo_id=demo_id, player_row=ranked_row,
+            long_range_metres=long_range_metres, feature_version=feature_version,
+        )
         row = ranked_row.to_frame().T.copy()
         for c in agg.columns:
             row[c] = agg.iloc[0][c]

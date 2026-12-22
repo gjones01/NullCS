@@ -23,22 +23,22 @@ export const navItems = [
 ] as const;
 
 export const heroMetrics = [
-  { label: "Dataset", value: "894 demos and 281,792 encounter windows in the historical research corpus" },
+  { label: "Dataset", value: "895 replays, with 173,072 encounter windows across 894 of them" },
   { label: "Features", value: "35 temporal CNN channels plus 449 player-demo ranking features" },
   { label: "Output", value: "Ranked players, model scores, and behavioral evidence for replay review" },
 ] as const;
 
 export const projectFacts = [
-  { label: "Replays in the research dataset", value: "894" },
-  { label: "Matches scored in internal testing", value: "860" },
-  { label: "Player results in internal testing", value: "6,886" },
-  { label: "Replay analyzed at a time", value: "1" },
+  { label: "Encounter windows", value: "173,072" },
+  { label: "Player results tested", value: "6,886" },
+  { label: "Raw score ROC-AUC", value: "0.9617" },
+  { label: "Average precision", value: "0.8043" },
 ] as const;
 
 export const benchmarkStats = [
-  { label: "Internal raw-score ROC-AUC", value: "0.957" },
-  { label: "Internal raw-score average precision", value: "0.797" },
-  { label: "Evaluated matches / 894 in corpus", value: "860" },
+  { label: "Internal raw-score ROC-AUC", value: "0.9617" },
+  { label: "Internal raw-score average precision", value: "0.8043" },
+  { label: "Evaluated matches / 895 in corpus", value: "860" },
   { label: "Evaluated player-match records", value: "6,886" },
 ] as const;
 
@@ -190,20 +190,20 @@ export const screenshotSlots = [
 export const proofCards = [
   {
     eyebrow: "Benchmark slices",
-    title: "Corrected internal evaluation: ROC-AUC 0.957 and average precision 0.797",
+    title: "October 2026 evaluation archive",
     body: "Five outer folds keep evaluation groups out of CNN fitting, preprocessing, player-model fitting, and calibration. These raw-score results use historical source labels, not an independent external test.",
     image: "/assets/proof-pack/corrected-score-distributions.png",
   },
   {
     eyebrow: "Per-demo surface",
-    title: "Review retrieval includes matches the model could not score",
+    title: "October 2026 retrieval including unscored matches",
     body: "A labeled positive player appears in the top 1 for 270 of 317 positive-label matches (85.2%), and the top 3 for 288 (90.9%). Tied scores affect placement; the published report includes tie bounds.",
     image: "/assets/proof-pack/corrected-review-retrieval.png",
   },
   {
     eyebrow: "Control path",
-    title: "Calibration remains a release blocker",
-    body: "Disjoint isotonic calibration improves Brier error from 0.0596 to 0.0548, but worsens log loss from 0.212 to 0.576. The experimental model has not replaced the desktop release.",
+    title: "October 2026 calibration study",
+    body: "Disjoint isotonic calibration improves Brier error from 0.0596 to 0.0548, but worsens log loss from 0.212 to 0.576. Beta 5 uses a new sigmoid calibrator.",
     image: "/assets/proof-pack/corrected-calibration.png",
   },
   {
@@ -215,7 +215,7 @@ export const proofCards = [
   {
     eyebrow: "Training scale",
     title: "A single match expands into many encounter windows and player-level aggregates",
-    body: "The benchmark contains 281,792 encounter windows and 6,886 evaluated player-demo rows after filtering.",
+    body: "The October plot shows 281,792 windows. Beta 5 uses 173,072 windows and evaluates 6,886 player records.",
     image: "/assets/proof-pack/training_data_scale.png",
   },
 ] as const;

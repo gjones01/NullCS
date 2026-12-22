@@ -51,6 +51,7 @@ from .config import (
     UPLOAD_DIR,
     model_version_label,
 )
+from main.src.utils.feature_contract import has_long_range_evidence, supported_reasons
 from main.src.utils.model_registry import resolve_model_artifacts
 from . import config as settings
 from main.src.utils.behavioral_context import build_demo_interpretations, interpretation_from_summary, load_demo_frames, build_demo_player_summary
@@ -906,7 +907,7 @@ def _row_summary(row: pd.Series) -> dict:
         "prefire_rate": _coalesce_metric(row, "prefire_rate"),
         "thrusmoke_kill_rate": _coalesce_metric(row, "thrusmoke_kill_rate"),
         "headshot_rate": _coalesce_metric(row, "headshot_rate"),
-        "long_range_fast_rt_rate_4": _coalesce_metric(row, "long_range_fast_rt_rate_4"),
+        "long_range_fast_rt_rate_4": _coalesce_metric(row, "long_range_fast_rt_rate_4") if has_long_range_evidence(row) else None,
     }
 
 
@@ -966,7 +967,8 @@ def _derive_interpretation(
     prefire = _clamp01(_coalesce_metric(row, "prefire_rate"))
     thrusmoke = _clamp01(_coalesce_metric(row, "thrusmoke_kill_rate"))
     headshot = _clamp01(_coalesce_metric(row, "headshot_rate"))
-    long_fast = _clamp01(_coalesce_metric(row, "long_range_fast_rt_rate_4", "long_fast_rt_pct"))
+    long_fast = (_clamp01(_coalesce_metric(row, "long_range_fast_rt_rate_4", "long_fast_rt_pct"))
+                 if has_long_range_evidence(row) else 0.0)
     confidence = _clamp01(_coalesce_metric(row, "confidence", "confidence_score"))
     risk = _clamp01(_coalesce_metric(row, "risk", "score", "proba_calibrated", "proba_cheater_infer"))
     ci_low = _coalesce_metric(row, "ci_low", "risk_p05")
@@ -1179,7 +1181,7 @@ def players_from_frame(safe_demo_id: str, data: pd.DataFrame, *, review_order: b
     total_players = int(len(data))
     for rank_idx, (_, row) in enumerate(data.iterrows(), start=1):
         risk = float(row.get("risk", row.get("proba_calibrated", row.get("proba_cheater_infer", 0.0))))
-        reasons = _parse_top_reasons(row.get("top_reasons"))
+        reasons = supported_reasons(row, _parse_top_reasons(row.get("top_reasons")))
         steamid = str(row.get("attacker_steamid", "")).strip()
         fallback_summary = summary_map.get(steamid, _row_summary(row))
         interpretation = interpretation_map.get(steamid) or interpretation_from_summary(

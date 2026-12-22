@@ -1,6 +1,62 @@
 # Results
 
-## December 2026 conditional XGBoost evaluation
+## Desktop beta 5 · December 22, 2026
+
+We rebuilt all 795 CS2CD matches and 100 professional replays. One match
+had no usable encounters or timed kills. The rebuild covered 110,590 kills
+and 173,072 encounters. The same 6,973 player-match identities and labels
+were present before filtering. The evaluation covers 6,886 eligible rows
+in 860 matches, with 992 positive and 5,894 negative labels.
+
+| Internal measure | December frozen features | Beta 5 rebuild | Beta 5 90% bootstrap interval |
+| --- | ---: | ---: | ---: |
+| Raw average precision | 0.7983 | 0.8043 | 0.7690–0.8419 |
+| Raw ROC-AUC | 0.9592 | 0.9617 | 0.9547–0.9691 |
+| Labeled player first | 273/293 | 276/293 (94.2%) | 92.2–96.2% |
+| First when only one player was labeled | 49/60 | 50/60 (83.3%) | — |
+| Matches with a flag and no eligible positive, review score ≥50 | 85/567 | 80/567 (14.1%) | — |
+
+The December baseline tested XGBoost on a frozen table. Beta 4 shipped older
+weights. Its encounter model and the historical table differed, so the
+baseline cannot measure that installer directly. The previous website showed
+the separate October experiment (0.797 average precision, 0.957 ROC-AUC).
+Its retrieval denominator included matches with no eligible positive player.
+Changes in evaluation and features prevent attributing differences to any
+one fix or claiming an improvement on future matches.
+
+**What changed.** The new windows remove repeated coverage of the same ticks
+within each round and directed pair (281,792 windows previously). Damage now
+uses reported HP, with ambiguous totals left unknown. Firearm events recovered
+45,675 hits on older pro patches. The range cutoff changed from 1,500 metres
+to 38.1 metres. Of 6,886 eligible players, 2,823 had a timed long-range kill
+and 2,565 had enough timing evidence for the percentile. No unsupported
+long-range reasons remained. Line of sight was unavailable.
+
+**Evaluation.** Five outer folds held out 172 matches each. Three inner folds
+compared 72 XGBoost configurations. The encounter predictions and shrinkage
+references were regenerated within splits. Each outer sigmoid calibrator used
+inner out-of-fold scores. Expected calibration error fell from 0.0363 for raw
+scores to 0.0139 after calibration. The shipped models were then fit for use
+on new matches. These results describe held-out predictions in the research
+dataset, with no independent external validation.
+
+**Ranking.** A labeled player appeared in the first three positions in 286
+of 293 matches (97.6%). The top-one and top-three counts also held when
+sorting by review score. Multiple labeled players make retrieval easier.
+Random ordering would put a labeled player first in 64.4% of these matches
+and 32.3% of the 60 single-positive matches.
+
+**Review burden.** At 50/100, the adjusted review score flagged 795 positive
+and 233 negative records, missing 197 positives (77.3% precision, 80.1%
+recall). One of the 100 pro matches had a flag. The desktop chart uses raw
+scores for its display bands. At 50 raw points, 853 positive and 309 negative
+records crossed the cutoff. Neither score establishes that someone cheated.
+
+See [methodology](METHODOLOGY.md) and [audit and rebuild steps](docs/DeepSeekValidation.md).
+
+---
+
+## Earlier December 2026 conditional XGBoost evaluation
 
 With 449 features the nested evaluation achieved **0.7983 average precision**
 and **0.9592 ROC-AUC** on 6,886 player rows from 860 demos. The highest raw

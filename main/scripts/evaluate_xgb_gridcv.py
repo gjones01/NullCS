@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 from importlib.metadata import version
 import json
 from pathlib import Path
@@ -17,7 +16,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]  # .../main
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from scripts.nested_xgb import nested_predictions
+from scripts.encounter_stack import EncounterStack, checked_summary, stack_manifest
+from scripts.nested_xgb import nested_predictions, shrinkage_inputs
 from src.utils.scoring import (
     apply_rt_low_evidence_downweight,
     compute_confidence_series,
@@ -34,7 +34,7 @@ from src.utils.metrics import (
     grouped_bootstrap_ci,
 )
 from src.utils.sample_weights import build_sample_weights
-from src.utils.feature_contract import eligible_players
+from src.utils.feature_contract import artifact_digest, eligible_players
 from src.utils.training_mode import (
     model_artifact_paths_for_stem,
     model_artifact_paths,
@@ -47,7 +47,6 @@ from src.utils.training_mode import (
 
 MODELS_ROOT = PROCESSED_ROOT / "models"
 REPORTS_ROOT = PROCESSED_ROOT / "reports"
-REPORTS_ROOT.mkdir(parents=True, exist_ok=True)
 
 THRESHOLDS = [0.2, 0.3, 0.4, 0.5]
 TOPK = [1, 2, 3, 5]
@@ -55,7 +54,13 @@ TOPK = [1, 2, 3, 5]
 def parse_args():
     ap = argparse.ArgumentParser()
     ap.add_argument("--train-data", default=None, help="Training data mode: local, cs2cd, or merged.")
+    ap.add_argument("--method", choices=["auto", "sigmoid", "isotonic"], default="auto",
+                    help="Fold-local calibration method, matching calibrate_model.py.")
+    ap.add_argument("--min-isotonic-positives", type=int, default=25)
     ap.add_argument("--use-saved-model", action="store_true")
+    ap.add_argument("--conditional-stack", action="store_true",
+                    help="Diagnostic only: reuse the historical NN table instead of regenerating the stack. "
+                         "Outputs go to reports/conditional and cannot be used for calibration.")
     ap.add_argument("--write-oof-parquet", action="store_true")
     ap.add_argument("--checkpoint-dir", type=Path)
     ap.add_argument("--rest-seconds", type=float, default=0.0)
@@ -63,6 +68,8 @@ def parse_args():
     ap.add_argument("--candidates", type=int, default=72)
     ap.add_argument("--ablation", action="store_true", help="Compare kill-only vs encounter+kill feature sets with grouped OOF.")
     ap.add_argument("--xgb-jobs", type=int, default=4, help="XGBoost internal parallel jobs for fold retraining.")
+    ap.add_argument("--nn-device", choices=["cpu", "cuda"],
+                    help="Device for nested encounter fits. Defaults to --device. Use cpu with CPU-only PyTorch.")
     ap.add_argument("--device", default="cpu", choices=["cpu", "cuda"], help="XGBoost device for fold retraining or saved-model scoring.")
     ap.add_argument("--artifact-stem", default=None, help="Optional artifact stem to evaluate instead of the mode default.")
     ap.add_argument(
@@ -182,17 +189,31 @@ def run_ablation_eval(
     xgb_jobs: int,
     device: str,
     train_mode: str,
+    *,
+    stack=None,
+    conditional_stack=False,
+    checkpoint_dir=None,
+    report_root=REPORTS_ROOT,
+    aggregate=None,
+    calibration_method="auto",
+    min_isotonic_positives=25,
 ) -> int:
     base_cols = infer_numeric_feature_cols(df)
     feature_sets = {
-        "kill_only": [c for c in base_cols if not str(c).startswith("enc_")],
+        "kill_only": [c for c in base_cols if not c.startswith(("enc_", "enn_")) and c != "aim_process_global_score"],
         "encounter_plus_kill": base_cols,
     }
     results: dict[str, dict[str, float | int | list[str]]] = {}
 
     for name, feature_cols in feature_sets.items():
         X = df[feature_cols].fillna(0.0).astype(float)
-        scores, calibrated, fold_ids, _ = nested_predictions(X, y, groups, None, xgb_jobs, device, search_jobs, candidates)
+        scores, calibrated, fold_ids, _ = nested_predictions(
+            X, y, groups, None, xgb_jobs, device, search_jobs, candidates,
+            stack=stack if name == "encounter_plus_kill" else None,
+            shrinkage=shrinkage_inputs(df, aggregate or {}, feature_cols),
+            conditional_stack=conditional_stack, checkpoint_dir=checkpoint_dir,
+            calibration_method=calibration_method, min_isotonic_positives=min_isotonic_positives,
+        )
         out = df[["demo_id", "map_name", "attacker_steamid", "attacker_name", "label"]].copy()
         out["attacker_steamid"] = out["attacker_steamid"].astype(str).str.strip()
         out["proba_raw_oof"] = scores
@@ -217,8 +238,9 @@ def run_ablation_eval(
         if metric in base and metric in combo:
             deltas[metric] = float(combo[metric]) - float(base[metric])
 
-    out_path = REPORTS_ROOT / f"feature_ablation_{train_mode}.json"
+    out_path = report_root / f"feature_ablation_{train_mode}.json"
     payload = {
+        "stack_evaluation": "conditional" if conditional_stack else ("nested" if stack else "none"),
         "feature_sets": results,
         "delta_encounter_plus_kill_vs_kill_only": deltas,
     }
@@ -247,7 +269,7 @@ def run_ablation_eval(
         )
         for metric, value in deltas.items():
             md_lines.append(f"- `{metric}`: {value:+.4f}")
-    (REPORTS_ROOT / f"feature_ablation_{train_mode}.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    (report_root / f"feature_ablation_{train_mode}.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
     print(f"[OK] wrote {out_path}")
     for name, payload in results.items():
         print(
@@ -272,9 +294,12 @@ def main():
     artifact_paths = model_artifact_paths_for_stem(MODELS_ROOT, artifact_stem) if artifact_stem else model_artifact_paths(MODELS_ROOT, train_mode)
     report_suffix = f"_{artifact_stem}" if artifact_stem else ("" if train_mode == "merged" else f"_{train_mode}")
     report_root = REPORTS_ROOT
-    if args.use_saved_model:
-        # Saved-model diagnostics must never overwrite held-out results.
-        report_root = REPORTS_ROOT / "insample"
+    report_root.mkdir(parents=True, exist_ok=True)
+    if args.use_saved_model and (args.conditional_stack or args.ablation):
+        raise ValueError("--use-saved-model cannot be combined with a retraining diagnostic")
+    if args.use_saved_model or args.conditional_stack:
+        # Conditional and in-sample diagnostics must never overwrite honest OOF results.
+        report_root = REPORTS_ROOT / ("insample" if args.use_saved_model else "conditional")
         report_root.mkdir(exist_ok=True)
         artifact_paths["eval_summary"] = report_root / artifact_paths["eval_summary"].name
     report_paths = report_artifact_paths_for_suffix(report_root, report_suffix)
@@ -287,7 +312,7 @@ def main():
     df["label"] = df["label"].astype(int)
     before_rows = len(df)
     before_demos = df["demo_id"].nunique()
-    df = eligible_players(df)
+    df = eligible_players(df).reset_index(drop=True)
     if len(df) < before_rows:
         print(f"[INFO] eligibility filter: rows {before_rows}->{len(df)} demos {before_demos}->{df['demo_id'].nunique()}")
 
@@ -309,8 +334,20 @@ def main():
             f"weighted_positive_rows={weight_stats['weighted_positive_rows']} weighted_demos_found={weight_stats['weighted_demos_found']}"
         )
 
+    stack = None
+    aggregate = checked_summary(data_path, train_mode)
+    stacked_cols = [c for c in (infer_numeric_feature_cols(df) if args.ablation else feature_cols) if c.startswith("enn_")]
+    if args.conditional_stack:
+        print("[WARN] Conditional evaluation uses a fixed encounter stack. Test demos may influence "
+              "training features. These are diagnostic scores only.")
+    elif stacked_cols and not args.use_saved_model:
+        manifest = stack_manifest(PROCESSED_ROOT, train_mode, aggregate, final_training=False)
+        stack = EncounterStack.load(df, train_mode, aggregate, manifest, args.nn_device or args.device, args.checkpoint_dir)
     if args.ablation:
-        return run_ablation_eval(df, y, groups, args.search_jobs, args.candidates, args.xgb_jobs, args.device, train_mode)
+        return run_ablation_eval(df, y, groups, args.search_jobs, args.candidates, args.xgb_jobs, args.device, train_mode,
+                                 stack=stack, conditional_stack=args.conditional_stack,
+                                 checkpoint_dir=args.checkpoint_dir, report_root=report_root, aggregate=aggregate,
+                                 calibration_method=args.method, min_isotonic_positives=args.min_isotonic_positives)
 
     fold_records = []
     if args.use_saved_model:
@@ -320,10 +357,20 @@ def main():
         raw_score_col = "proba_cheater_insample"
     else:
         print("[INFO] Default mode: computing grouped OOF predictions with fold retraining.")
+        shrinkage = shrinkage_inputs(df, aggregate, feature_cols)
+        changed_cols = (stacked_cols if stack is not None else []) + list(shrinkage)
+        held = pd.DataFrame(index=df.index, columns=changed_cols, dtype=float) if changed_cols else None
         scores, calibrated, fold_ids, fold_records = nested_predictions(
             X, y, groups, sample_weight, args.xgb_jobs, args.device, args.search_jobs, args.candidates,
-            checkpoint_dir=args.checkpoint_dir, rest_seconds=args.rest_seconds,
+            checkpoint_dir=args.checkpoint_dir, rest_seconds=args.rest_seconds, stack=stack,
+            conditional_stack=args.conditional_stack, held_out_features=held, shrinkage=shrinkage,
+            calibration_method=args.method, min_isotonic_positives=args.min_isotonic_positives,
         )
+        if held is not None:
+            if held.isna().any().any():
+                raise RuntimeError("Missing fold-specific features")
+            # Report the scores actually used in each outer fold.
+            df[changed_cols] = held
         mode = "oof"
         raw_score_col = "proba_raw_oof"
 
@@ -332,7 +379,8 @@ def main():
     print(f"\n[{mode.upper()}] PR-AUC={pr:.4f} ROC-AUC={roc:.4f}")
 
     out_cols = unique_preserve_order(
-        ["demo_id", "map_name", "attacker_steamid", "attacker_name", "label", *feature_cols]
+        ["demo_id", "map_name", "attacker_steamid", "attacker_name", "label",
+         *[c for c in ("rt_n", "n_kills_with_rt", "rounds_played") if c in df], *feature_cols]
     )
     out = df[out_cols].copy()
     out["attacker_steamid"] = out["attacker_steamid"].astype(str).str.strip()
@@ -367,11 +415,14 @@ def main():
         ]
     )
     oof_rows = out[oof_cols].copy()
+    oof_sha256 = {}
     if mode == "oof":
         oof_rows.to_csv(report_paths["player_oof_csv"], index=False)
+        oof_sha256["csv"] = artifact_digest(report_paths["player_oof_csv"])
         print(f"[OK] wrote {report_paths['player_oof_csv']}")
         if args.write_oof_parquet:
             oof_rows.to_parquet(report_paths["player_oof_parquet"], index=False)
+            oof_sha256["parquet"] = artifact_digest(report_paths["player_oof_parquet"])
             print(f"[OK] wrote {report_paths['player_oof_parquet']}")
 
     demo_rows = []
@@ -453,15 +504,22 @@ def main():
         "ranking_ci": ranking_ci,
         "ece_raw": expected_calibration_error(y, raw_probs),
         "ece_calibrated": expected_calibration_error(y, cal_probs),
-        "calibration_method_eval": "outer-fold isotonic on inner OOF scores" if mode == "oof" else "saved calibrator (in-sample)",
-        "evaluation_mode": mode,
+        "calibration_method_eval": f"outer-fold {args.method} on inner OOF scores" if mode == "oof" else "saved calibrator (in-sample)",
+        "evaluation_mode": "conditional" if args.conditional_stack else mode,
+        "stack_evaluation": ("conditional" if args.conditional_stack else "insample" if args.use_saved_model
+                             else "nested" if stack is not None else "none"),
+        "fold_local_shrinkage": list(shrinkage) if mode == "oof" else [],
+        "oof_sha256": oof_sha256,
+        "encounter_manifest_sha256": aggregate.get("encounter_manifest_sha256"),
+        "model_sha256": artifact_digest(artifact_paths["model"]) if artifact_paths["model"].exists() else None,
         "folds": fold_records,
         "feature_count": len(feature_cols),
-        "feature_list_sha256": hashlib.sha256(feature_list_path.read_bytes()).hexdigest(),
-        "table_sha256": hashlib.sha256(data_path.read_bytes()).hexdigest(),
+        "feature_list_sha256": artifact_digest(feature_list_path),
+        "table_sha256": artifact_digest(data_path),
         "environment": {pkg: version(pkg) for pkg in ("xgboost", "scikit-learn", "torch", "numpy", "pandas")},
         "candidates": args.candidates,
         "device": args.device,
+        "nn_device": (args.nn_device or args.device) if stack is not None else None,
         "xgb_jobs": args.xgb_jobs,
         "upweight_positive_demos": upweight_positive_demos,
         "positive_demo_weight": float(args.positive_demo_weight),
@@ -490,7 +548,7 @@ def main():
     artifact_paths["eval_summary"].write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"[OK] wrote {artifact_paths['eval_summary']}")
     update_training_report(artifact_paths["eval_summary"], train_mode)
-    print(f"[OK] wrote {MODELS_ROOT / 'TRAINING_REPORT.md'}")
+    print(f"[OK] wrote {artifact_paths['eval_summary'].parent / 'TRAINING_REPORT.md'}")
 
 
 if __name__ == "__main__":

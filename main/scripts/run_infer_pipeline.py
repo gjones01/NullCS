@@ -45,7 +45,10 @@ from src.utils.scoring import (
     top_signal_titles,
 )
 from src.utils.model_registry import resolve_model_artifacts
-from src.utils.feature_contract import eligible_players, inference_eligibility, model_distance_threshold, LONG_RANGE_METRES
+from src.utils.feature_contract import (
+    LONG_RANGE_METRES, FEATURE_CONTRACT_VERSION, artifact_digest, eligible_players, encounter_version,
+    has_long_range_evidence, inference_eligibility, model_feature_settings,
+)
 from src.utils.project_paths import RAW_UPLOADS_ROOT
 from src.models.encounter_nn import (
     INLINE_DEMO_ID_PREFIXES,
@@ -80,7 +83,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument(
         "--model-artifact",
         default=None,
-        help="Optional model artifact filename/path. Default: newest model in processed/models.",
+        help="Optional model artifact filename/path. Defaults to the configured model or the pinned CS2CD model.",
     )
     return ap.parse_args()
 
@@ -119,7 +122,8 @@ def _high_tag_flags(row: pd.Series) -> dict[str, bool]:
     out = {}
     for c in ["prefire_pct", "thrusmoke_pct", "hs_pct", "long_fast_rt_pct"]:
         v = row.get(c, np.nan)
-        out[c] = bool(pd.notna(v) and float(v) >= 0.90)
+        supported = c != "long_fast_rt_pct" or has_long_range_evidence(row)
+        out[c] = bool(supported and pd.notna(v) and float(v) >= 0.90)
     return out
 
 
@@ -143,6 +147,7 @@ def _build_player_features_for_demo(
     encounter_path: Path | None = None,
     *, shrinkage_references: dict[str, float] | None = None,
     long_range_metres: float = LONG_RANGE_METRES,
+    feature_version: int = FEATURE_CONTRACT_VERSION,
 ) -> pd.DataFrame:
     df = pd.read_parquet(engagement_path)
     if df.empty:
@@ -170,7 +175,8 @@ def _build_player_features_for_demo(
                 encounter_df["attacker_name"] = ""
 
     agg = agg_mod.aggregate_kill_and_encounter_frames(
-        df, encounter_df, shrinkage_references=shrinkage_references, long_range_metres=long_range_metres
+        df, encounter_df, shrinkage_references=shrinkage_references, long_range_metres=long_range_metres,
+        feature_version=feature_version,
     )
     agg = eligible_players(agg)
     audit = inference_eligibility(df, agg)
@@ -247,7 +253,7 @@ def _merge_encounter_nn_features_for_demo(
     encounter_df: pd.DataFrame,
     processed_root: Path,
     train_mode: str,
-    *, semantics: str = "legacy-v1",
+    *, semantics: str | None = None,
     indexes=None,
 ) -> pd.DataFrame:
     artifacts = encounter_model_artifacts(processed_root / "models", train_mode)
@@ -255,8 +261,10 @@ def _merge_encounter_nn_features_for_demo(
         return player_df
     if encounter_df.empty:
         return player_df
+    manifest = json.loads(artifacts["manifest"].read_text(encoding="utf-8"))
+    if manifest.get("encounter_version", 1) != encounter_version(encounter_df):
+        raise ValueError("Encounter windows do not match the trained NN version")
     try:
-        manifest = json.loads(artifacts["manifest"].read_text(encoding="utf-8"))
         if manifest.get("max_demos") not in (None, ""):
             print("[WARN] encounter NN artifact came from a capped smoke run; skipping stack features in inference")
             return player_df
@@ -274,14 +282,39 @@ def _merge_encounter_nn_features_for_demo(
         print(f"[OK] wrote {out_path}")
         return merged
     except Exception as exc:
-        if semantics != "legacy-v1":
+        if semantics == "aligned-v2":
             raise RuntimeError("Corrected encounter model scoring failed") from exc
         print(f"[WARN] encounter NN scoring skipped: {exc}")
         return player_df
 
 
+def _validated_v2_inputs(model_path: Path, features_path: Path, models_dir: Path, mode: str) -> dict:
+    """Validate the training-time references and serving stack before parsing."""
+    training = json.loads(model_path.with_name(model_path.stem + "_training_manifest.json").read_text(encoding="utf8"))
+    if (artifact_digest(model_path) != training.get("model_sha256")
+            or artifact_digest(features_path) != training.get("feature_list_sha256")):
+        raise ValueError("Model or feature list does not match its training manifest")
+    summary = training["aggregate_summary"]
+    refs = summary.get("shrinkage_references") or {}
+    if (set(refs) != set(agg_mod.SHRINKAGE_COLUMNS)
+            or not all(np.isfinite(float(v)) for v in refs.values())):
+        raise ValueError("Missing or invalid training shrinkage references")
+    if any(c.strip().startswith("enn_") for c in features_path.read_text(encoding="utf8").splitlines()):
+        files = encounter_model_artifacts(models_dir, mode)
+        if artifact_digest(files["manifest"]) != summary.get("encounter_manifest_sha256"):
+            raise ValueError("Encounter NN manifest does not match XGBoost training")
+        manifest = json.loads(files["manifest"].read_text(encoding="utf8"))
+        if manifest.get("encounter_version") != FEATURE_CONTRACT_VERSION:
+            raise ValueError("Encounter NN window version mismatch")
+        for key in ("model", "features", "preproc"):
+            if artifact_digest(files[key]) != manifest.get("artifacts_sha256", {}).get(key):
+                raise ValueError(f"Encounter NN {key} does not match the training manifest")
+    return refs
+
+
 def _selected_train_mode(models_dir: Path, model_artifact: str | None) -> tuple[Path, Path, str]:
-    model_path, feats_path = resolve_model_artifacts(models_dir, model_artifact)
+    requested_model = model_artifact or os.environ.get("NULLCS_MODEL_ARTIFACT") or os.environ.get("CLARITY_MODEL_ARTIFACT")
+    model_path, feats_path = resolve_model_artifacts(models_dir, requested_model)
     manifest_path = model_path.with_name(f"{model_path.stem}_training_manifest.json")
     train_mode = "merged"
     if manifest_path.exists():
@@ -294,13 +327,13 @@ def _selected_train_mode(models_dir: Path, model_artifact: str | None) -> tuple[
 
 
 def _build_demo_feature_frames_demoparser2(
-    demo_file: Path, demo_id: str
+    demo_file: Path, demo_id: str, *, legacy_encounters: bool = False
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, object], dict, tuple]:
     print("[NULLCS_STAGE] parsing", flush=True)
-    match = load_demoparser2_demo(demo_file, demo_id=demo_id)
+    match = load_demoparser2_demo(demo_file, demo_id=demo_id, include_damage_amounts=not legacy_encounters)
     print("[NULLCS_STAGE] feature_processing", flush=True)
     prepared = cs2cd_build_mod.prepare_match_indexes(match)
-    kill_df, encounter_df = cs2cd_build_mod.build_match_outputs(match, prepared=prepared)
+    kill_df, encounter_df = cs2cd_build_mod.build_match_outputs(match, prepared=prepared, legacy_encounters=legacy_encounters)
     provenance = dict(getattr(match, "parser_provenance", None) or {})
     from src.utils.player_coverage import collect_coverage
     from src.features.aggregate_player_features import MIN_KILLS
@@ -412,8 +445,7 @@ def _infer_scores(
     reports_dir = processed_root / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
 
-    requested_model = model_artifact or os.environ.get("NULLCS_MODEL_ARTIFACT") or os.environ.get("CLARITY_MODEL_ARTIFACT")
-    model_path, feats_path = resolve_model_artifacts(models_dir, requested_model)
+    model_path, feats_path, _ = _selected_train_mode(models_dir, model_artifact)
     model_hash = _sha256_file(model_path)
     feats_hash = _sha256_file(feats_path)
 
@@ -457,6 +489,9 @@ def _infer_scores(
         pct_cols = [c for c in out.columns if c.endswith("_pct")]
         z_cols = [c for c in out.columns if c.endswith("_z")]
         lobby_pct = {c: (None if pd.isna(r.get(c)) else float(r.get(c))) for c in pct_cols}
+        if not has_long_range_evidence(r):
+            lobby_pct["long_fast_rt_pct"] = None
+            lobby_pct["prefire_long_range_pct"] = None
         lobby_z = {c: (None if pd.isna(r.get(c)) else float(r.get(c))) for c in z_cols}
         feat_row = {}
         for c in feature_cols:
@@ -590,6 +625,10 @@ def main() -> int:
     pipeline_contract = load_pipeline_contract(model_path)
     print(f"[INFO] selected model: {model_path.name} train_mode={train_mode}")
 
+    feature_version, threshold = model_feature_settings(model_path)
+    references = agg_mod.load_shrinkage_stats(agg_mod.shrinkage_stats_path(processed_root, train_mode))
+    if feature_version == FEATURE_CONTRACT_VERSION:
+        references = _validated_v2_inputs(model_path, _feats_path, models_dir, train_mode)
     parse_warning = None
     encounter_warning = None
     parser_mode = "demoparser2_local"
@@ -597,7 +636,7 @@ def main() -> int:
         print(f"[WARN] model train_mode={train_mode}; demo will still be parsed with demoparser2-local for schema parity")
 
     kill_df, encounter_df, parser_provenance, coverage, indexes = _build_demo_feature_frames_demoparser2(
-        demo_file, demo_id=demo_id
+        demo_file, demo_id=demo_id, legacy_encounters=feature_version == 1
     )
     print(
         "[INFO] parsed demo with demoparser2-local "
@@ -620,22 +659,23 @@ def main() -> int:
     print(f"[OK] wrote {encounter_path}")
     print(f"[OK] wrote {provenance_path}")
 
-    threshold = model_distance_threshold(model_path)
-    references = (pipeline_contract['shrinkage_references'] if pipeline_contract else
-                  agg_mod.load_shrinkage_stats(agg_mod.shrinkage_stats_path(processed_root, train_mode)))
+    if pipeline_contract:
+        references = pipeline_contract['shrinkage_references']
     player_df = _build_player_features_for_demo(eng_path, demo_id=demo_id, encounter_path=encounter_path,
-        shrinkage_references=references, long_range_metres=threshold)
+        shrinkage_references=references, long_range_metres=threshold, feature_version=feature_version)
     print("[NULLCS_STAGE] inference", flush=True)
-    player_df = _merge_encounter_nn_features_for_demo(player_df, encounter_df, processed_root, train_mode,
-        indexes=indexes, semantics=pipeline_contract['encounter_aggregation'] if pipeline_contract else 'legacy-v1')
-    if pipeline_contract and ('enn_score_mean' not in player_df or player_df['enn_score_mean'].isna().any()):
-        raise RuntimeError('Corrected pipeline requires encounter predictions for every eligible player')
+    uses_stack = any(c.strip().startswith("enn_") for c in _feats_path.read_text(encoding="utf8").splitlines())
+    if uses_stack:
+        player_df = _merge_encounter_nn_features_for_demo(player_df, encounter_df, processed_root, train_mode,
+            indexes=indexes, semantics=pipeline_contract['encounter_aggregation'] if pipeline_contract else None)
+        if "enn_score_mean" not in player_df or player_df["enn_score_mean"].isna().any():
+            raise RuntimeError("The selected model requires encounter predictions for every eligible player")
     per_demo_player_path = demo_dir / "player_features_infer.parquet"
     player_df.to_parquet(per_demo_player_path, index=False)
     print(f"[OK] wrote {per_demo_player_path}")
 
     print("[NULLCS_STAGE] scoring", flush=True)
-    infer_ranked, debug_trace = _infer_scores(player_df, processed_root=processed_root, model_artifact=args.model_artifact)
+    infer_ranked, debug_trace = _infer_scores(player_df, processed_root=processed_root, model_artifact=str(model_path.resolve()))
     per_demo_report_dir = reports_root / demo_id
     per_demo_report_dir.mkdir(parents=True, exist_ok=True)
     from src.utils.player_coverage import finish_coverage
@@ -656,6 +696,8 @@ def main() -> int:
         "demo_file": str(demo_file),
         "eligibility": inference_eligibility(kill_df, player_df),
         "model_long_range_threshold_metres": threshold,
+        "feature_contract_version": feature_version,
+        "encounter_version": feature_version,
         "zip_path": "",
         "parser_mode": parser_mode,
         "demoparser2_version": parser_provenance.get("demoparser2_version") or _package_version("demoparser2"),

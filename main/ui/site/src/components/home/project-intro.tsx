@@ -25,12 +25,12 @@ export function ProjectIntro() {
                 <div className="mt-8 grid gap-3 sm:grid-cols-2">
                   <div className="rounded-[1.35rem] border border-white/10 bg-[#0c1018] px-4 py-3">
                     <div className="text-[0.72rem] uppercase tracking-[0.22em] text-zinc-500">Training scale</div>
-                    <div className="mt-2 font-display text-2xl tracking-[-0.05em] text-white">894 matches</div>
+                    <div className="mt-2 font-display text-2xl tracking-[-0.05em] text-white">895 matches</div>
                     <p className="mt-2 text-sm leading-6 text-zinc-400">Suspicious, normal legit, and pro stress-test slices in the current CS2 research stack.</p>
                   </div>
                   <div className="rounded-[1.35rem] border border-white/10 bg-[#0c1018] px-4 py-3">
                     <div className="text-[0.72rem] uppercase tracking-[0.22em] text-zinc-500">Encounter scale</div>
-                    <div className="mt-2 font-display text-2xl tracking-[-0.05em] text-white">281,792 rows</div>
+                    <div className="mt-2 font-display text-2xl tracking-[-0.05em] text-white">173,072 rows</div>
                     <p className="mt-2 text-sm leading-6 text-zinc-400">One match expands into many encounter windows and control-path measurements.</p>
                   </div>
                 </div>
